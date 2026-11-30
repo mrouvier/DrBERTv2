@@ -1,0 +1,10 @@
+inherit: [tiny_rtd.yaml, ../pretrain/fragments/moe.yaml]
+run_name: tiny-moe-rtd
+output_dir: debug_run/runs/moe_rtd
+model:
+  moe:
+    num_experts: 4
+objective:
+  generator:
+    model:
+      moe: {enabled: false}

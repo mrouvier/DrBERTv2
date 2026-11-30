@@ -1,0 +1,36 @@
+# =============================================================================
+# RTD (Replaced Token Detection) : ELECTRA / DeBERTaV3 / CamemBERTaV2
+# Générateur MLM entraîné conjointement ; le discriminateur est le modèle final.
+#   loss = generator.loss_weight * L_MLM + rtd.loss_weight * L_RTD
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/rtd.yaml
+# Export : python -m drbert.export_hf --checkpoint <output_dir> --part discriminator --output ...
+# =============================================================================
+inherit: base.yaml
+
+run_name: drbertv2-base-rtd
+output_dir: $SCRATCH/drbertv2/runs/base-rtd
+
+objective:
+  type: rtd
+  masking:
+    mask_prob: 0.20            # CamemBERTaV2 : 20 % ; DeBERTaV3 / ELECTRA : 15 %
+    mask_token_prob: 0.8
+    random_token_prob: 0.1
+    whole_word: false
+  generator:
+    mode: joint
+    model:                     # générateur = config `model` + ces surcharges
+      num_hidden_layers: 6     # DeBERTaV3 : même largeur, moitié de la profondeur
+      # Variante ELECTRA (générateur étroit) :
+      # hidden_size: 256
+      # num_attention_heads: 4
+      # intermediate_size: 1024
+      # (et model.embedding_size: 768 pour partager les embeddings)
+    loss_weight: 1.0
+    enhanced_mask_decoder: false   # true = générateur avec EMD, comme le code officiel DeBERTaV3
+  rtd:
+    loss_weight: 50.0          # lambda de DeBERTaV3 / ELECTRA
+    embedding_sharing: gdes    # gdes (DeBERTaV3) | es (ELECTRA) | copy | none
+    head: debertav3            # debertav3 | electra | modernelectra
+    temperature: 1.0           # échantillonnage des remplacements dans softmax(logits / T)
+    exclude_special_tokens: true

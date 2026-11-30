@@ -1,0 +1,17 @@
+# Générateur gelé = le run tiny_mlm (même largeur), comme dans ModernELECTRA
+inherit: [tiny_base.yaml]
+run_name: tiny-rtd-bwr
+output_dir: debug_run/runs/rtd_bwr
+objective:
+  type: rtd_bwr
+  masking: {mask_prob: 0.3}
+  generator:
+    mode: frozen
+    checkpoint: debug_run/runs/mlm
+  rtd:
+    loss_weight: 1.0
+    embedding_sharing: copy
+    head: modernelectra
+    temperature_schedule: {t0: 1.5, c: 0.1, s0: 1, t_min: 0.9}
+  bwr:
+    loss_weight: 0.003

@@ -1,0 +1,7 @@
+# Tokenizer jouet pour scripts/smoke_test.sh (chemins relatifs à la racine du dépôt)
+inherit: ../tokenizer/wordpiece_32k.yaml
+output_dir: debug_run/tokenizer
+vocab_size: 2000
+corpus:
+  files: [debug_run/corpus/*.txt]
+  max_characters: null

@@ -1,0 +1,23 @@
+# Étape 2 « contexte long » (CamemBERTaV2 : séquences de 1024, lr 3e-4, 1k pas de warmup)
+# Initialise les poids depuis l'étape 1 (optimiseur et pas repartent de zéro).
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/rtd_stage2_1024.yaml
+inherit: rtd.yaml
+
+run_name: drbertv2-base-rtd-1024
+output_dir: $SCRATCH/drbertv2/runs/base-rtd-1024
+
+data:
+  max_seq_length: 1024
+
+optimizer:
+  lr: 3.0e-4
+
+scheduler:
+  warmup_steps: 1000
+  min_lr_ratio: 0.0333       # 1e-5 / 3e-4
+
+training:
+  init_from: $SCRATCH/drbertv2/runs/base-rtd   # run de l'étape 1 (dernier checkpoint)
+  max_steps: 17000
+  global_batch_size: 2048
+  micro_batch_size: 32

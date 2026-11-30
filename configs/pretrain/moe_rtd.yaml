@@ -1,0 +1,13 @@
+# MoE + RTD : discriminateur MoE, générateur dense
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/moe_rtd.yaml
+inherit: [rtd.yaml, fragments/moe.yaml]
+
+run_name: drbertv2-base-moe-rtd
+output_dir: $SCRATCH/drbertv2/runs/base-moe-rtd
+
+objective:
+  generator:
+    model:
+      num_hidden_layers: 6
+      moe:
+        enabled: false       # générateur dense (mettre true pour un générateur MoE)

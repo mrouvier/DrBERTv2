@@ -1,0 +1,31 @@
+# Petit modèle pour vérifier l'installation (CPU, 1 GPU ou QoS dev de Jean Zay)
+inherit: ../pretrain/base.yaml
+tokenizer: debug_run/tokenizer
+data:
+  train: [debug_run/data/train]
+  valid: [debug_run/data/train_valid]
+  max_seq_length: 128
+  num_workers: 1
+model:
+  hidden_size: 128
+  num_hidden_layers: 4
+  num_attention_heads: 4
+  intermediate_size: 512
+  max_position_embeddings: 128
+  position_buckets: 32
+optimizer:
+  lr: 1.0e-3
+scheduler:
+  warmup_steps: 20
+training:
+  max_steps: 100
+  global_batch_size: 32
+  micro_batch_size: 16
+  precision: fp32
+  log_every: 20
+  eval_every: 50
+  eval_batches: 4
+  save_every: 50
+  keep_last: 1
+logging:
+  tensorboard: false

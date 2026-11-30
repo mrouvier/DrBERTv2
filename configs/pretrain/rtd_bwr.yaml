@@ -1,0 +1,61 @@
+# =============================================================================
+# RTD + BWR (Boundary-Window Reconstruction) : recette ModernELECTRA (arXiv 2611.31495)
+#   - générateur MLM pré-entraîné puis GELÉ (configs/pretrain/generator_mlm.yaml)
+#   - embeddings du discriminateur copiés depuis le générateur
+#   - corruption : 30 % des tokens, tous remplacés par un échantillon du générateur
+#     à température T(s) = max(t_min, t0 - c ln(1 + s / s0))
+#   - BWR : chaque token est reconstruit à partir des deux bords d'une fenêtre [l, r]
+#     (largeur 3..12) qui le contient : b = LN((1 - a) h_l + a h_r)
+#   - loss = L_RTD + 0.003 L_BWR ; la tête BWR est jetée après le pré-entraînement
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/rtd_bwr.yaml
+#
+# Variante sans générateur pré-entraîné : objective.generator.mode=joint
+# (+ objective.generator.model.num_hidden_layers=6, rtd.embedding_sharing=gdes).
+# =============================================================================
+inherit: base.yaml
+
+run_name: drbertv2-base-rtd-bwr
+output_dir: $SCRATCH/drbertv2/runs/base-rtd-bwr
+
+objective:
+  type: rtd_bwr
+  masking:
+    mask_prob: 0.30
+    mask_token_prob: 0.8
+    random_token_prob: 0.1
+  generator:
+    mode: frozen
+    checkpoint: $SCRATCH/drbertv2/runs/generator-mlm   # run (-> dernier checkpoint) ou checkpoint
+  rtd:
+    loss_weight: 1.0
+    embedding_sharing: copy    # avec un générateur gelé, gdes est équivalent à copy
+    head: modernelectra
+    exclude_special_tokens: true
+    temperature_schedule:      # T atteint t_min vers s = s0 (e^6 - 1) ~ 403 s0
+      t0: 1.5
+      c: 0.1
+      s0: 250                  # ~ max_steps / 400 (ModernELECTRA : 460 pour 185k pas)
+      t_min: 0.9
+  bwr:
+    loss_weight: 0.003
+    min_width: 3
+    max_width: 12
+    transform: auto            # auto : copie gelée de la transformation LM du générateur
+    target_fraction: 1.0       # < 1 pour sous-échantillonner les cibles BWR
+    chunk_size: 8192           # projection sur le vocabulaire par blocs (checkpointing)
+
+optimizer:
+  lr: 6.0e-4
+  betas: [0.9, 0.98]
+  eps: 1.0e-6
+  weight_decay: 0.01
+
+scheduler:                     # WSD 5/85/10, décroissance 1 - sqrt jusqu'à 0.1 x lr
+  type: wsd
+  warmup_steps: 5000
+  decay_ratio: 0.1
+  decay_shape: sqrt
+  min_lr_ratio: 0.1
+
+training:
+  grad_clip: 1.0               # ModernELECTRA n'écrête pas mais utilise StableAdamW

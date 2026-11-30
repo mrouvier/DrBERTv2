@@ -1,0 +1,6 @@
+# MoE + MLM
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/moe_mlm.yaml
+inherit: [mlm.yaml, fragments/moe.yaml]
+
+run_name: drbertv2-base-moe-mlm
+output_dir: $SCRATCH/drbertv2/runs/base-moe-mlm

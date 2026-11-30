@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drbert"
+version = "0.1.0"
+description = "Toolkit de pré-entraînement d'encodeurs DeBERTaV3 / CamemBERTaV2 : MLM, RTD, RTD+BWR, MoE"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.1",
+    "numpy",
+    "pyyaml",
+    "tokenizers>=0.15",
+    "transformers>=4.38",
+]
+
+[project.optional-dependencies]
+logging = ["tensorboard", "wandb"]
+data = ["pyarrow", "zstandard"]
+dev = ["pytest"]
+
+[project.scripts]
+drbert-train-tokenizer = "drbert.train_tokenizer:main"
+drbert-preprocess = "drbert.preprocess:main"
+drbert-pretrain = "drbert.pretrain:main"
+drbert-export-hf = "drbert.export_hf:main"
+
+[tool.setuptools.packages.find]
+include = ["drbert*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

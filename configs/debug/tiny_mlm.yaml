@@ -1,0 +1,6 @@
+inherit: [tiny_base.yaml]
+run_name: tiny-mlm
+output_dir: debug_run/runs/mlm
+objective:
+  type: mlm
+  masking: {mask_prob: 0.3}

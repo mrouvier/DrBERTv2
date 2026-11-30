@@ -1,0 +1,48 @@
+# =============================================================================
+# Tokenizer WordPiece 32k « à la CamemBERTaV2 »
+#   - [PAD]=0 [CLS]=1 [SEP]=2 [UNK]=3 [MASK]=4
+#   - tokens "\n" et "\t", séquences d'emojis découpées en emojis simples
+#   - nombres découpés en groupes de 2 chiffres maximum (2024 -> 20 24)
+#   - élisions françaises conservées avec leur apostrophe (l' d' qu' lorsqu' ...)
+#
+# Lancement :  python -m drbert.train_tokenizer --config configs/tokenizer/wordpiece_32k.yaml
+# Jean Zay  :  sbatch slurm/jz_train_tokenizer.slurm configs/tokenizer/wordpiece_32k.yaml
+# Surcharges en ligne de commande : ... vocab_size=50000 corpus.sample_rate=0.1
+# =============================================================================
+
+output_dir: $WORK/drbertv2/tokenizers/wordpiece-32k
+
+type: wordpiece              # wordpiece | unigram | bpe (SentencePiece-like) | bytelevel_bpe
+vocab_size: 32768            # tokens spéciaux et réservés compris
+min_frequency: 2
+limit_alphabet: 1000         # nombre max de caractères de base
+num_reserved_tokens: 0       # emplacements [unused0..N-1] (CamemBERTaV2 en réserve ~400)
+
+# Normalisation
+unicode_normalization: nfkc  # nfc | nfkc | nfd | nfkd | none  (nfkc : µ -> μ, ² -> 2, ﬁ -> fi)
+lowercase: false
+strip_accents: false
+normalize_apostrophes: true  # ’ -> '
+clean_emojis: true           # supprime ZWJ / sélecteurs de variante
+keep_newlines: true          # "\n" et "\t" deviennent des tokens
+
+# Pré-tokenisation (wordpiece)
+split_elisions: true
+split_punctuation: true
+max_digits: 2                # 0 = pas de découpage des nombres, 1 = chiffre par chiffre
+
+model_max_length: 1024
+num_threads: null            # threads Rust (null = tous les cœurs)
+
+corpus:
+  files:                     # motifs glob (** récursif) ; .txt, .jsonl, .parquet, .gz
+    - $SCRATCH/drbertv2/corpus/**/*.txt
+  format: auto               # auto | txt | jsonl | parquet
+  txt_mode: line             # line : 1 doc/ligne | paragraph : docs séparés par une ligne vide | file
+  text_field: text           # champ texte (jsonl / parquet)
+  min_chars: 1
+  # Quelques Go de texte suffisent pour 32k tokens. Pour un gros corpus, préférer
+  # sample_rate (échantillonnage uniforme) à max_characters (début du corpus seulement).
+  sample_rate: 1.0
+  max_characters: 10000000000
+  seed: 1234

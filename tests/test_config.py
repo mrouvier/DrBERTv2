@@ -1,0 +1,41 @@
+import pytest
+
+from drbert.config import ConfigError, PretrainConfig, load_config
+
+ROOT_CONFIGS = __import__("pathlib").Path(__file__).resolve().parents[1] / "configs"
+
+
+def test_inheritance_overrides_and_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_SCRATCH", "/scratch/me")
+    base = tmp_path / "base.yaml"
+    base.write_text("output_dir: $MY_SCRATCH/run\nmodel:\n  hidden_size: 256\n  num_attention_heads: 4\ntraining:\n  max_steps: 10\n")
+    child = tmp_path / "child.yaml"
+    child.write_text("inherit: base.yaml\nmodel:\n  num_hidden_layers: 3\noptimizer:\n  lr: 1e-4\n")
+    cfg = load_config(PretrainConfig, child, ["training.max_steps=20", "model.moe.enabled=true"])
+    assert cfg.output_dir == "/scratch/me/run"
+    assert cfg.model.hidden_size == 256 and cfg.model.num_hidden_layers == 3
+    assert cfg.optimizer.lr == 1e-4  # "1e-4" (a string for PyYAML) converted to float
+    assert cfg.training.max_steps == 20 and cfg.model.moe.enabled
+
+
+def test_unknown_key_is_an_error(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("model:\n  hiden_size: 12\n")
+    with pytest.raises(ConfigError, match="hiden_size"):
+        load_config(PretrainConfig, path)
+
+
+def test_invalid_choice(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("objective:\n  type: clm\n")
+    with pytest.raises(ConfigError):
+        load_config(PretrainConfig, path)
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in (ROOT_CONFIGS / "pretrain").glob("*.yaml")))
+def test_shipped_pretrain_configs_are_valid(name, monkeypatch):
+    monkeypatch.setenv("SCRATCH", "/scratch")
+    monkeypatch.setenv("WORK", "/work")
+    cfg = load_config(PretrainConfig, ROOT_CONFIGS / "pretrain" / name)
+    assert cfg.output_dir.startswith("/scratch/")
+    assert cfg.training.global_batch_size % cfg.training.micro_batch_size == 0

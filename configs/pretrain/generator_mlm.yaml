@@ -1,0 +1,36 @@
+# =============================================================================
+# Étape 1 de ModernELECTRA : pré-entraîner seul le générateur MLM, qui sera ensuite gelé
+# pour RTD + BWR (configs/pretrain/rtd_bwr.yaml -> objective.generator.checkpoint).
+# Même largeur que le discriminateur (pour réutiliser sa transformation LM dans la tête
+# BWR), moitié de la profondeur, masquage 30 %, ~10 % du budget du discriminateur.
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/generator_mlm.yaml
+# =============================================================================
+inherit: base.yaml
+
+run_name: drbertv2-generator
+output_dir: $SCRATCH/drbertv2/runs/generator-mlm
+
+model:
+  num_hidden_layers: 6
+
+objective:
+  type: mlm
+  masking:
+    mask_prob: 0.30
+    mask_token_prob: 0.8
+    random_token_prob: 0.1
+
+optimizer:
+  lr: 6.0e-4
+  betas: [0.9, 0.98]
+
+scheduler:                     # WSD 5/85/10 avec décroissance 1 - sqrt jusqu'à 0.1 x lr
+  type: wsd
+  warmup_steps: 1000
+  decay_ratio: 0.1
+  decay_shape: sqrt
+  min_lr_ratio: 0.1
+
+training:
+  max_steps: 20000
+  save_every: 2000

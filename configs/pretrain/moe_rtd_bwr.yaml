@@ -1,0 +1,6 @@
+# MoE + RTD + BWR : discriminateur MoE, générateur dense gelé (configs/pretrain/generator_mlm.yaml)
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/moe_rtd_bwr.yaml
+inherit: [rtd_bwr.yaml, fragments/moe.yaml]
+
+run_name: drbertv2-base-moe-rtd-bwr
+output_dir: $SCRATCH/drbertv2/runs/base-moe-rtd-bwr

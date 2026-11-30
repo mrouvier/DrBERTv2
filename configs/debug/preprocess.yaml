@@ -1,0 +1,6 @@
+inherit: ../preprocess/corpus.yaml
+tokenizer: debug_run/tokenizer
+output_prefix: debug_run/data/train
+valid_every: 50
+corpus:
+  files: [debug_run/corpus/*.txt]

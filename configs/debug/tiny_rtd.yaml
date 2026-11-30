@@ -1,0 +1,13 @@
+inherit: [tiny_base.yaml]
+run_name: tiny-rtd
+output_dir: debug_run/runs/rtd
+objective:
+  type: rtd
+  masking: {mask_prob: 0.2}
+  generator:
+    mode: joint
+    model: {num_hidden_layers: 2}
+  rtd:
+    loss_weight: 50.0
+    embedding_sharing: gdes
+    head: debertav3

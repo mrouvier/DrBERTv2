@@ -1,0 +1,27 @@
+# =============================================================================
+# Tokenisation du corpus en fichiers binaires « packés » (memmap) pour le pré-entraînement
+#
+#   python -m drbert.preprocess --config configs/preprocess/corpus.yaml
+#   # en parallèle (job array SLURM, fichiers répartis entre shards) :
+#   sbatch --array=0-15 slurm/jz_preprocess.slurm configs/preprocess/corpus.yaml 16
+#
+# Sorties : <output_prefix>.bin/.idx/.json (+ <output_prefix>_valid.* si valid_every > 0)
+# Avec N shards : <output_prefix>_00000 ... -> dans la config de pré-entraînement,
+#   data.train: [".../train_?????"]  et  data.valid: [".../train_?????_valid"]
+# =============================================================================
+
+tokenizer: $WORK/drbertv2/tokenizers/wordpiece-32k
+output_prefix: $SCRATCH/drbertv2/data/wordpiece-32k/train
+
+valid_every: 2000      # 1 document sur 2000 part dans le jeu de validation (0 = pas de validation)
+append_sep: true       # [SEP] à la fin de chaque document (séparateur dans les séquences packées)
+min_tokens: 1
+batch_size: 4096       # documents par lot (tokenisation parallèle en Rust)
+log_every: 50
+
+corpus:
+  files:
+    - $SCRATCH/drbertv2/corpus/**/*.txt
+  format: auto
+  txt_mode: line
+  text_field: text

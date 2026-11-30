@@ -1,0 +1,18 @@
+# =============================================================================
+# MLM (Masked Language Modeling) avec l'architecture DeBERTaV3
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm.yaml
+# =============================================================================
+inherit: base.yaml
+
+run_name: drbertv2-base-mlm
+output_dir: $SCRATCH/drbertv2/runs/base-mlm
+
+objective:
+  type: mlm
+  masking:
+    mask_prob: 0.30            # BERT/DeBERTa : 0.15, ModernBERT : 0.30, CamemBERTv2 : 0.40
+    mask_token_prob: 0.8       # 80 % [MASK]
+    random_token_prob: 0.1     # 10 % token aléatoire, 10 % inchangé
+    whole_word: false
+  mlm:
+    enhanced_mask_decoder: false   # EMD de DeBERTa (positions absolues + dernière couche x2)

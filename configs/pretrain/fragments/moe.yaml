@@ -1,0 +1,18 @@
+# Fragment Mixture-of-Experts, à combiner avec un objectif :
+#   inherit: [../rtd.yaml, fragments/moe.yaml]
+# Chaque couche MoE remplace le FFN dense par num_experts experts (routage top-k par token).
+model:
+  moe:
+    enabled: true
+    num_experts: 8
+    top_k: 2
+    every_n_layers: 2              # MoE une couche sur deux (1 = toutes les couches)
+    layers: null                   # ou liste explicite d'indices, ex. [3, 7, 11]
+    expert_intermediate_size: null # null = model.intermediate_size
+    num_shared_experts: 0          # experts toujours actifs (style DeepSeek-MoE)
+    implementation: dropless       # dropless (exact) | capacity (formes statiques, torch.compile)
+    capacity_factor: 1.25          # uniquement pour implementation=capacity
+    normalize_top_k: true
+    router_jitter: 0.0
+    aux_loss_weight: 0.01          # perte d'équilibrage (Switch Transformer)
+    z_loss_weight: 0.001           # z-loss du routeur (ST-MoE)
