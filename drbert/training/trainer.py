@@ -1,6 +1,7 @@
 """Distributed pre-training loop (DDP, bf16, gradient accumulation, auto-resume)."""
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import signal
@@ -74,6 +75,15 @@ def count_parameters(model: torch.nn.Module) -> Dict[str, int]:
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return {"total": total, "trainable": trainable}
+
+
+def _ddp_buffer_kwargs() -> dict:
+    """Our buffers are constant lookup tables (identical on every rank): no sync at each forward.
+    Recent torch renamed `broadcast_buffers` to `forward_sync_buffers` (which still syncs once at
+    init, harmless here)."""
+    if "forward_sync_buffers" in inspect.signature(DDP.__init__).parameters:
+        return {"forward_sync_buffers": False}
+    return {"broadcast_buffers": False}
 
 
 def _worker_init(_worker_id: int) -> None:
@@ -182,7 +192,7 @@ def pretrain(cfg: PretrainConfig) -> None:
             model,
             device_ids=[env.device.index] if env.device.type == "cuda" else None,
             find_unused_parameters=tcfg.ddp_find_unused_parameters,
-            broadcast_buffers=False,
+            **_ddp_buffer_kwargs(),
             bucket_cap_mb=tcfg.ddp_bucket_cap_mb,
             gradient_as_bucket_view=True,
         )

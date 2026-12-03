@@ -2,7 +2,7 @@
 # Vérifie toute la chaîne sur un corpus jouet (quelques minutes sur CPU) :
 # corpus -> tokenizer -> prétraitement -> MLM -> RTD -> RTD+BWR (générateur gelé) -> MoE -> export HF
 #
-#   bash scripts/smoke_test.sh                       # CPU ou 1 GPU
+#   bash scripts/smoke_test.sh                       # CPU ou 1 GPU (bash, pas sh)
 #   LAUNCHER="torchrun --nproc_per_node=4" PRECISION=bf16 bash scripts/smoke_test.sh
 #   Jean Zay (QoS dev) : sbatch slurm/jz_smoke_test.slurm
 set -eo pipefail
@@ -12,6 +12,7 @@ PYTHON=${PYTHON:-python}
 LAUNCHER=${LAUNCHER:-$PYTHON}
 PRECISION=${PRECISION:-fp32}
 
+$PYTHON -m drbert.env_check   # stops here if the Python environment is inconsistent
 rm -rf debug_run
 $PYTHON -m drbert.data.toy debug_run/corpus/corpus.txt 20000
 $PYTHON -m drbert.train_tokenizer --config configs/debug/tokenizer.yaml

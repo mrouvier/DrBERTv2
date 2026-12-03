@@ -3,20 +3,36 @@
 #   source slurm/jz_env.sh h100   # nœuds GPU H100
 #   source slurm/jz_env.sh cpu    # nœuds CPU (tokenizer, prétraitement)
 #
-# À VÉRIFIER sur Jean Zay : `module avail pytorch-gpu` donne les versions disponibles ;
-# changez DRBERT_PYTORCH_MODULE (ou exportez-la avant sbatch) si la version par défaut
-# n'existe pas. Le toolkit n'a besoin que de torch>=2.1, transformers, tokenizers,
-# numpy et pyyaml (tous fournis par les modules pytorch-gpu de l'IDRIS).
+# Deux façons d'avoir Python / PyTorch, à ne JAMAIS mélanger (sinon : paquets d'une autre
+# version de Python, ou erreur du type "libtorch_cuda.so: undefined symbol: ncclCommResume") :
+#
+#  1. Module IDRIS (par défaut). À VÉRIFIER : `module avail pytorch-gpu` donne les versions ;
+#     exportez DRBERT_PYTORCH_MODULE=pytorch-gpu/py3/<version> si la valeur par défaut n'existe pas.
+#  2. Votre propre env (venv ou conda) : export DRBERT_ENV=$WORK/envs/DrBERTv2 avant sbatch.
+#     Aucun module n'est alors chargé ; l'env doit contenir torch, transformers, tokenizers,
+#     numpy et pyyaml (pip install dans l'env, sans --user).
+#
+# Vérification : python -m drbert.env_check
 
 KIND=${1:-h100}
-module purge
-if [ "$KIND" = "h100" ]; then
-  module load arch/h100   # donne accès aux modules compilés pour la partition H100
-fi
-module load "${DRBERT_PYTORCH_MODULE:-pytorch-gpu/py3/2.6.0}"
-
 export DRBERT_ROOT=${DRBERT_ROOT:-$SLURM_SUBMIT_DIR}
-export PYTHONPATH="$DRBERT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+
+module purge
+if [ -n "$DRBERT_ENV" ]; then
+  if [ ! -x "$DRBERT_ENV/bin/python" ]; then
+    echo "DRBERT_ENV=$DRBERT_ENV : $DRBERT_ENV/bin/python introuvable" >&2
+    return 1 2>/dev/null || exit 1
+  fi
+  export PATH="$DRBERT_ENV/bin:$PATH"
+  export PYTHONNOUSERSITE=1            # ignore ~/.local (paquets installés avec --user)
+  export PYTHONPATH="$DRBERT_ROOT"     # ignore tout PYTHONPATH hérité du shell
+else
+  if [ "$KIND" = "h100" ]; then
+    module load arch/h100   # donne accès aux modules compilés pour la partition H100
+  fi
+  module load "${DRBERT_PYTORCH_MODULE:-pytorch-gpu/py3/2.6.0}"
+  export PYTHONPATH="$DRBERT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+fi
 export PYTHONUNBUFFERED=1
 
 # Pas d'accès internet depuis les nœuds de calcul

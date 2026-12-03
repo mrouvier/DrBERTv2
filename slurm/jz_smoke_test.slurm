@@ -19,5 +19,5 @@
 #     configs/debug/tiny_rtd.yaml training.micro_batch_size=4 training.precision=bf16 output_dir=debug_run/runs/rtd_multinode
 
 cd "$SLURM_SUBMIT_DIR" || exit 1
-source slurm/jz_env.sh h100
+source slurm/jz_env.sh h100 || exit 1
 PRECISION=bf16 bash scripts/smoke_test.sh

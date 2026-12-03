@@ -33,10 +33,10 @@ drbert/
   model/heads.py            têtes MLM (+EMD), RTD, BWR
   objectives/               MLM, RTD / RTD+BWR
   training/                 boucle DDP, optimiseur/schedulers, checkpoints, logs
-  train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py      (points d'entrée)
+  train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py  env_check.py   (points d'entrée)
 configs/  tokenizer/ preprocess/ pretrain/ debug/
 slurm/    scripts Jean Zay (tokenizer, prétraitement, pré-entraînement, chaînage, smoke test)
-tests/    62 tests (équivalence avec transformers, MoE, données, runs complets, DDP, signaux)
+tests/    64 tests (équivalence avec transformers, MoE, données, runs complets, DDP, signaux)
 ```
 
 ## Installation
@@ -51,10 +51,24 @@ git clone https://github.com/mrouvier/DrBERTv2.git $WORK/DrBERTv2 && cd $WORK/Dr
 mkdir -p logs
 ```
 
-Pour choisir le module PyTorch : `module avail pytorch-gpu`, puis
-`export DRBERT_PYTORCH_MODULE=pytorch-gpu/py3/<version>` avant `sbatch`. La valeur par défaut est dans
-`slurm/jz_env.sh`. Le compte de projet se règle avec `export SBATCH_ACCOUNT=<projet>@h100`, ou
-`sbatch -A ...`, ou en éditant `--account` dans les scripts.
+**Environnement Python sur Jean Zay : l'un OU l'autre, jamais les deux.** Charger un module IDRIS
+et activer en plus un env personnel provoque deux types d'erreurs :
+- des paquets d'une autre version de Python récupérés via `PYTHONPATH` ;
+- des erreurs comme `libtorch_cuda.so: undefined symbol: ncclCommResume`, quand la NCCL du module
+  passe devant celle de torch.
+
+1. **Module IDRIS** (par défaut) : `module avail pytorch-gpu`, puis
+   `export DRBERT_PYTORCH_MODULE=pytorch-gpu/py3/<version>` avant `sbatch`. La valeur par défaut est
+   dans `slurm/jz_env.sh`.
+2. **Env personnel** (venv ou conda) : il doit contenir torch, transformers, tokenizers, numpy et
+   pyyaml. Faites `export DRBERT_ENV=$WORK/envs/DrBERTv2` avant `sbatch`. Aucun module n'est alors
+   chargé, et le `PYTHONPATH` hérité comme `~/.local` sont ignorés.
+
+`python -m drbert.env_check` vérifie l'environnement (versions, chemins, NCCL). Les scripts SLURM et
+le smoke test l'exécutent au démarrage.
+
+Le compte de projet se règle avec `export SBATCH_ACCOUNT=<projet>@h100`, avec `sbatch -A ...`, ou en
+éditant `--account` dans les scripts.
 
 Hors Jean Zay : `pip install -e .` (ou simplement `PYTHONPATH=$PWD`).
 
@@ -248,7 +262,7 @@ fusionné `scaled_dot_product_attention`, ce qui évite de stocker la softmax.
 ## Tests
 
 ```bash
-python -m pytest tests -q        # 62 tests, ~1 min sur CPU
+python -m pytest tests -q        # 64 tests, ~1 min sur CPU
 ```
 
 Couverture :

@@ -18,6 +18,7 @@ CONFIG=$1
 if [ -z "$CONFIG" ]; then echo "usage: sbatch $0 <config.yaml> [cle=valeur ...]"; exit 1; fi
 shift
 cd "$SLURM_SUBMIT_DIR" || exit 1
-source slurm/jz_env.sh cpu
+source slurm/jz_env.sh cpu || exit 1
+python -m drbert.env_check || exit 1
 
 python -u -m drbert.train_tokenizer --config "$CONFIG" num_threads="$SLURM_CPUS_PER_TASK" "$@"

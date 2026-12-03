@@ -25,7 +25,8 @@ CONFIG=$1
 if [ -z "$CONFIG" ]; then echo "usage: sbatch $0 <config.yaml> [cle=valeur ...]"; exit 1; fi
 shift
 cd "$SLURM_SUBMIT_DIR" || exit 1
-source slurm/jz_env.sh h100
+source slurm/jz_env.sh h100 || exit 1
+python -m drbert.env_check || exit 1
 
 OUTPUT_DIR=$(python -m drbert.pretrain --config "$CONFIG" --print-config "$@" \
   | python -c "import sys, yaml; print(yaml.safe_load(sys.stdin)['output_dir'])") || exit 1
