@@ -8,20 +8,26 @@ are purely implementation choices:
 * ``attention_implementation: sdpa`` feeds them as an additive bias to
   ``F.scaled_dot_product_attention`` (fused memory-efficient kernel, no stored softmax);
 * any FFN can be replaced by a Mixture-of-Experts layer (``model.moe``).
+
+This file and moe.py are shipped with the exported MoE models, whose Hugging Face code
+(modeling_drbert_moe.py) builds the encoder with them: they import nothing else from the toolkit.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from ..config import ModelConfig
 from .moe import MoEFeedForward
+
+# A drbert.config.ModelConfig, or any object with its attributes (the exported MoE models build one
+# from their Hugging Face config). Not imported: see the module docstring.
+ModelConfig = Any
 
 
 def _gelu_tanh(x: torch.Tensor) -> torch.Tensor:

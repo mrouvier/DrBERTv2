@@ -10,15 +10,26 @@ Two implementations sharing the same parameters:
   and the token then only goes through the residual connection.
 
 Auxiliary losses: Switch load-balancing loss and ST-MoE router z-loss.
+
+Shipped with the exported MoE models (see deberta.py): it only imports torch.
 """
 from __future__ import annotations
 
 import math
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def weighted_auxiliary_loss(aux: List[torch.Tensor], aux_loss_weight: float, z_loss_weight: float) -> torch.Tensor:
+    """Auxiliary loss of a model: load-balancing loss and z-loss averaged over its MoE layers, then weighted.
+
+    ``aux`` has one ``[load_balancing, z_loss, max_load]`` tensor per MoE layer (``MoEFeedForward.forward``).
+    """
+    load_balancing, z_loss, _ = torch.stack(aux).float().mean(dim=0)
+    return aux_loss_weight * load_balancing + z_loss_weight * z_loss
 
 
 class MoEFeedForward(nn.Module):

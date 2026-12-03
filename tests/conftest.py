@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+# transformers copies there the code of the exported MoE models that it loads (not in ~/.cache)
+os.environ.setdefault("HF_MODULES_CACHE", tempfile.mkdtemp(prefix="drbert-hf-modules-"))
 
 from drbert.config import CorpusConfig, PreprocessConfig, TokenizerTrainConfig  # noqa: E402
 from drbert.data.toy import write_toy_corpus, write_toy_jsonl  # noqa: E402

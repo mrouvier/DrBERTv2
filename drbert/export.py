@@ -1,14 +1,20 @@
-"""Export a checkpoint of this toolkit to the Hugging Face ``deberta-v2`` format.
+"""Export a checkpoint of this toolkit to the Hugging Face format.
 
-Dense models only: the backbone uses the exact parameter names of
-``transformers.DebertaV2Model``. Parts:
+Dense models become ``deberta-v2`` models of transformers (the backbone uses the exact parameter
+names of ``transformers.DebertaV2Model``). Parts:
 * ``model``         : MLM run          -> DebertaV2ForMaskedLM
 * ``discriminator`` : RTD / RTD+BWR run -> DebertaV2Model (GDES / ES embeddings merged)
 * ``generator``     : RTD / RTD+BWR run -> DebertaV2ForMaskedLM
+
+transformers has no DeBERTa with Mixture-of-Experts layers: MoE models are exported with the code of
+their classes (``trust_remote_code``, see model/modeling_drbert_moe.py), as DrBertMoEForMaskedLM or
+DrBertMoEModel, which AutoModelForTokenClassification / ForSequenceClassification also load.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -17,13 +23,24 @@ import torch
 from .config import ModelConfig, PretrainConfig, from_dict, load_config
 from .model.deberta import DebertaModel
 from .model.heads import MaskedLMModel
-from .tokenization.vocab import VocabInfo
+from .tokenization.vocab import VocabInfo, load_tokenizer, make_portable
 from .training.checkpoint import load_state, resolve_checkpoint_dir
 from .utils import get_logger
 
 log = get_logger()
 
 HF_ACT = {"gelu": "gelu", "gelu_tanh": "gelu_pytorch_tanh", "gelu_new": "gelu_pytorch_tanh", "relu": "relu", "silu": "silu"}
+
+# The code shipped with an exported MoE model, and the classes that its config.json names
+MOE_CODE_DIR = Path(__file__).resolve().parent / "model"
+MOE_CODE_FILES = ("configuration_drbert_moe.py", "modeling_drbert_moe.py", "deberta.py", "moe.py")
+MOE_AUTO_MAP = {
+    "AutoConfig": "configuration_drbert_moe.DrBertMoEConfig",
+    "AutoModel": "modeling_drbert_moe.DrBertMoEModel",
+    "AutoModelForMaskedLM": "modeling_drbert_moe.DrBertMoEForMaskedLM",
+    "AutoModelForTokenClassification": "modeling_drbert_moe.DrBertMoEForTokenClassification",
+    "AutoModelForSequenceClassification": "modeling_drbert_moe.DrBertMoEForSequenceClassification",
+}
 
 
 def to_hf_config(model_cfg: ModelConfig, vocab: VocabInfo):
@@ -97,52 +114,127 @@ def extract_part(checkpoint, part: str = "auto"):
     return cfg.model, part, backbone, None, info, cfg
 
 
-def export_to_hf(checkpoint, output_dir, part: str = "auto", tokenizer: Optional[str] = None, verify: bool = True) -> Path:
-    from transformers import AutoTokenizer, DebertaV2ForMaskedLM, DebertaV2Model
+def to_moe_config(model_cfg: ModelConfig):
+    """The Hugging Face config of an exported MoE model (configuration_drbert_moe.py)."""
+    from .model.configuration_drbert_moe import DrBertMoEConfig
 
+    n, moe = model_cfg.num_hidden_layers, model_cfg.moe
+    return DrBertMoEConfig(
+        vocab_size=model_cfg.vocab_size,
+        hidden_size=model_cfg.hidden_size,
+        embedding_size=model_cfg.embedding_size,
+        num_hidden_layers=n,
+        num_attention_heads=model_cfg.num_attention_heads,
+        intermediate_size=model_cfg.intermediate_size,
+        hidden_act=model_cfg.hidden_act,
+        hidden_dropout_prob=model_cfg.hidden_dropout_prob,
+        attention_probs_dropout_prob=model_cfg.attention_probs_dropout_prob,
+        max_position_embeddings=model_cfg.max_position_embeddings,
+        relative_attention=model_cfg.relative_attention,
+        position_buckets=model_cfg.position_buckets,
+        max_relative_positions=model_cfg.max_relative_positions,
+        pos_att_type=list(model_cfg.pos_att_type),
+        share_att_key=model_cfg.share_att_key,
+        norm_rel_ebd=model_cfg.norm_rel_ebd,
+        position_biased_input=model_cfg.position_biased_input,
+        layer_norm_eps=model_cfg.layer_norm_eps,
+        initializer_range=model_cfg.initializer_range,
+        attention_implementation=model_cfg.attention_implementation,
+        moe={
+            "num_experts": moe.num_experts,
+            "top_k": moe.top_k,
+            "layers": [i for i in range(n) if moe.is_moe_layer(i, n)],
+            "expert_intermediate_size": moe.expert_intermediate_size,
+            "num_shared_experts": moe.num_shared_experts,
+            "implementation": moe.implementation,
+            "capacity_factor": moe.capacity_factor,
+            "normalize_top_k": moe.normalize_top_k,
+            "router_jitter": moe.router_jitter,
+            "aux_loss_weight": moe.aux_loss_weight,
+            "z_loss_weight": moe.z_loss_weight,
+        },
+        pad_token_id=model_cfg.pad_token_id,
+        auto_map=dict(MOE_AUTO_MAP),
+    )
+
+
+def _dense_model(model_cfg: ModelConfig, vocab: VocabInfo, backbone_state: dict, head_state: Optional[dict]):
+    from transformers import DebertaV2ForMaskedLM, DebertaV2Model
+
+    hf_config = to_hf_config(model_cfg, vocab)
+    if head_state is None:
+        return DebertaV2Model(hf_config), backbone_state
+    hf_state = {f"deberta.{k}": v for k, v in backbone_state.items()}
+    hf_state.update({
+        "cls.predictions.transform.dense.weight": head_state["dense.weight"],
+        "cls.predictions.transform.dense.bias": head_state["dense.bias"],
+        "cls.predictions.transform.LayerNorm.weight": head_state["LayerNorm.weight"],
+        "cls.predictions.transform.LayerNorm.bias": head_state["LayerNorm.bias"],
+        "cls.predictions.bias": head_state["bias"],
+        "cls.predictions.decoder.bias": head_state["bias"],
+        "cls.predictions.decoder.weight": backbone_state["embeddings.word_embeddings.weight"],
+    })
+    return DebertaV2ForMaskedLM(hf_config), hf_state
+
+
+def _moe_model(model_cfg: ModelConfig, backbone_state: dict, head_state: Optional[dict]):
+    from .model.modeling_drbert_moe import DrBertMoEForMaskedLM, DrBertMoEModel
+
+    hf_config = to_moe_config(model_cfg)
+    if head_state is None:
+        return DrBertMoEModel(hf_config), backbone_state
+    hf_state = {f"deberta.{k}": v for k, v in backbone_state.items()}
+    hf_state.update({f"mlm_head.{k}": v for k, v in head_state.items()})
+    return DrBertMoEForMaskedLM(hf_config), hf_state
+
+
+def _verification_inputs(vocab: VocabInfo, model_cfg: ModelConfig):
+    """Two random sequences, the second one ending with padding."""
+    generator = torch.Generator().manual_seed(0)
+    length = min(64, model_cfg.max_position_embeddings)
+    ids = torch.randint(5, vocab.size, (2, length), generator=generator)
+    mask = torch.ones_like(ids)
+    mask[1, length // 2:] = 0
+    ids[1, length // 2:] = vocab.pad_id
+    return ids, mask
+
+
+def _max_difference(a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor) -> float:
+    """On the real tokens: padding positions are not outputs (transformers' DeBERTa masks their queries too)."""
+    return (a - b)[mask.bool()].abs().max().item()
+
+
+def export_to_hf(checkpoint, output_dir, part: str = "auto", tokenizer: Optional[str] = None, verify: bool = True) -> Path:
     model_cfg, part, backbone_state, head_state, info, run_cfg = extract_part(checkpoint, part)
-    if model_cfg.moe.enabled:
-        raise NotImplementedError(
-            "MoE checkpoints cannot be expressed with transformers' DebertaV2 classes; use the native checkpoint"
-        )
     tokenizer_path = tokenizer or run_cfg.tokenizer
     vocab = VocabInfo.from_pretrained(tokenizer_path)
-    hf_config = to_hf_config(model_cfg, vocab)
+    is_moe = model_cfg.moe.enabled
+    if is_moe:
+        if model_cfg.moe.implementation != "dropless":
+            # With the capacity of the experts, the output of a token would depend on the other tokens of its batch
+            log.info("MoE layers exported with dropless routing (pre-trained with %s)", model_cfg.moe.implementation)
+            model_cfg = dataclasses.replace(model_cfg, moe=dataclasses.replace(model_cfg.moe, implementation="dropless"))
+        hf_model, hf_state = _moe_model(model_cfg, backbone_state, head_state)
+    else:
+        hf_model, hf_state = _dense_model(model_cfg, vocab, backbone_state, head_state)
     if head_state is not None:
-        hf_model = DebertaV2ForMaskedLM(hf_config)
-        hf_state = {f"deberta.{k}": v for k, v in backbone_state.items()}
-        hf_state.update({
-            "cls.predictions.transform.dense.weight": head_state["dense.weight"],
-            "cls.predictions.transform.dense.bias": head_state["dense.bias"],
-            "cls.predictions.transform.LayerNorm.weight": head_state["LayerNorm.weight"],
-            "cls.predictions.transform.LayerNorm.bias": head_state["LayerNorm.bias"],
-            "cls.predictions.bias": head_state["bias"],
-            "cls.predictions.decoder.bias": head_state["bias"],
-            "cls.predictions.decoder.weight": backbone_state["embeddings.word_embeddings.weight"],
-        })
         emd = info.get("enhanced_mask_decoder") if part == "model" else info.get("generator_emd")
         if emd:
             log.warning("The Enhanced Mask Decoder does not exist in transformers: the exported MLM head is "
                         "applied directly to the last layer (the encoder itself is exact)")
-    else:
-        hf_model = DebertaV2Model(hf_config)
-        hf_state = backbone_state
     missing, unexpected = hf_model.load_state_dict(hf_state, strict=False)
     if missing or unexpected:
         raise RuntimeError(f"State dict mismatch. Missing: {missing} Unexpected: {unexpected}")
+    hf_model.eval()
+    base = hf_model.deberta if head_state is not None else hf_model
+    ids, mask = _verification_inputs(vocab, model_cfg)
 
     if verify:
         reference = DebertaModel(model_cfg)
         reference.load_state_dict(backbone_state, strict=True)
         reference.eval()
-        hf_model.eval()
-        torch.manual_seed(0)
-        ids = torch.randint(5, vocab.size, (2, min(64, model_cfg.max_position_embeddings)))
         with torch.no_grad():
-            ours = reference(ids).last_hidden_state
-            base = hf_model.deberta if head_state is not None else hf_model
-            theirs = base(ids).last_hidden_state
-        diff = (ours - theirs).abs().max().item()
+            diff = _max_difference(reference(ids, mask).last_hidden_state, base(ids, attention_mask=mask).last_hidden_state, mask)
         log.info("Verification: max |ours - transformers| = %.2e", diff)
         if diff > 1e-3:
             raise RuntimeError(f"Exported model differs from the checkpoint (max diff {diff})")
@@ -150,7 +242,25 @@ def export_to_hf(checkpoint, output_dir, part: str = "auto", tokenizer: Optional
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     hf_model.save_pretrained(str(output_dir))
-    AutoTokenizer.from_pretrained(tokenizer_path).save_pretrained(str(output_dir))
+    if is_moe:
+        for name in MOE_CODE_FILES:
+            shutil.copyfile(MOE_CODE_DIR / name, output_dir / name)
+    load_tokenizer(tokenizer_path).save_pretrained(str(output_dir))
+    make_portable(output_dir)  # DrBenchmark loads it with transformers < 5
+
+    if verify and is_moe:
+        # The model as transformers loads it from the directory, with the code that was copied there
+        from transformers import AutoModel, AutoModelForMaskedLM
+
+        auto_class = AutoModelForMaskedLM if head_state is not None else AutoModel
+        reloaded = auto_class.from_pretrained(str(output_dir), trust_remote_code=True).eval()
+        reloaded_base = reloaded.deberta if head_state is not None else reloaded
+        with torch.no_grad():
+            diff = _max_difference(reloaded_base(ids, attention_mask=mask).last_hidden_state,
+                                   base(ids, attention_mask=mask).last_hidden_state, mask)
+        log.info("Verification of the exported code (trust_remote_code): max difference = %.2e", diff)
+        if diff > 1e-5:
+            raise RuntimeError(f"The model loaded from {output_dir} differs from the export (max diff {diff})")
     log.info("Exported %s (%s) to %s", part, type(hf_model).__name__, output_dir)
     return output_dir
 

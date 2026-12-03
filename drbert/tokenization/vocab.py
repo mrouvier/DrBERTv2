@@ -3,7 +3,38 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List
+
+# The generic fast tokenizer of transformers (the class of this toolkit's tokenizers), as
+# tokenizer_config.json names it. transformers 5 writes "TokenizersBackend", a name that
+# AutoTokenizer of transformers 4 does not know (DrBenchmark needs transformers < 5).
+GENERIC_TOKENIZER_CLASSES = ("PreTrainedTokenizerFast", "TokenizersBackend")
+
+
+def _tokenizer_class(path):
+    config = Path(path) / "tokenizer_config.json"
+    if not config.is_file():
+        return None
+    return json.loads(config.read_text(encoding="utf-8")).get("tokenizer_class")
+
+
+def load_tokenizer(path):
+    """A fast tokenizer, whichever version of transformers saved it: the generic class is loaded by name."""
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    if _tokenizer_class(path) in GENERIC_TOKENIZER_CLASSES:
+        return PreTrainedTokenizerFast.from_pretrained(str(path))
+    return AutoTokenizer.from_pretrained(path, use_fast=True)
+
+
+def make_portable(directory) -> None:
+    """Name the generic class in tokenizer_config.json as both transformers 4 and 5 load it with AutoTokenizer."""
+    path = Path(directory) / "tokenizer_config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if config.get("tokenizer_class") == "TokenizersBackend":
+        config["tokenizer_class"] = "PreTrainedTokenizerFast"
+        path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 @dataclass
@@ -21,11 +52,9 @@ class VocabInfo:
     @classmethod
     def from_pretrained(cls, path: str) -> "VocabInfo":
         """Load from any Hugging Face *fast* tokenizer directory (ours or e.g. camembertav2-base)."""
-        from transformers import AutoTokenizer
-
         if not path:
             raise ValueError("No tokenizer path given (set `tokenizer:` in the config)")
-        tok = AutoTokenizer.from_pretrained(path, use_fast=True)
+        tok = load_tokenizer(path)
         if not tok.is_fast:
             raise ValueError(f"{path}: a fast tokenizer (tokenizer.json) is required")
         for name in ("pad_token", "cls_token", "sep_token", "mask_token"):

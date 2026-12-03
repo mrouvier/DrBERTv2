@@ -69,3 +69,24 @@ def test_moe_backbone_layers_and_aux():
     assert flags == [False, True, False, True]
     out = model(torch.randint(5, 200, (2, 20)), torch.ones(2, 20, dtype=torch.long))
     assert len(out.aux) == 2
+
+
+def test_code_shipped_with_moe_exports_is_self_contained():
+    """transformers copies these files next to an exported MoE model, then runs them without the toolkit.
+
+    They may only import each other, and the modeling file imports all of them: transformers copies
+    the files that it imports, not the ones that they import.
+    """
+    import re
+
+    from drbert.export import MOE_AUTO_MAP, MOE_CODE_DIR, MOE_CODE_FILES
+
+    def relative_imports(name):
+        text = (MOE_CODE_DIR / name).read_text(encoding="utf-8")
+        assert not re.search(r"^\s*(from|import)\s+drbert\b", text, flags=re.MULTILINE), name
+        return {f"{module}.py" for module in re.findall(r"^\s*from\s+\.(\S+)\s+import", text, flags=re.MULTILINE)}
+
+    everything = set().union(*(relative_imports(name) for name in MOE_CODE_FILES))
+    assert everything <= set(MOE_CODE_FILES)
+    assert everything <= relative_imports("modeling_drbert_moe.py") | {"modeling_drbert_moe.py"}
+    assert {reference.split(".")[0] + ".py" for reference in MOE_AUTO_MAP.values()} <= set(MOE_CODE_FILES)

@@ -34,6 +34,30 @@ def test_vocab_info(tokenizer_dir):
     assert len(vocab.word_start) == vocab.size
 
 
+def test_tokenizer_saved_by_transformers_5(tokenizer_dir, tmp_path):
+    """transformers 5 names the generic tokenizer "TokenizersBackend", which transformers 4 (DrBenchmark) does not know."""
+    import dataclasses
+    import shutil
+
+    from transformers import AutoTokenizer
+
+    from drbert.tokenization.vocab import make_portable
+
+    assert json.loads((tokenizer_dir / "tokenizer_config.json").read_text())["tokenizer_class"] == "PreTrainedTokenizerFast"
+    saved_by_v5 = tmp_path / "tokenizer"
+    shutil.copytree(tokenizer_dir, saved_by_v5)
+    config_file = saved_by_v5 / "tokenizer_config.json"
+    config_file.write_text(json.dumps({**json.loads(config_file.read_text()), "tokenizer_class": "TokenizersBackend"}))
+
+    def fields(vocab):
+        return {k: v for k, v in dataclasses.asdict(vocab).items() if k != "path"}
+
+    assert fields(VocabInfo.from_pretrained(str(saved_by_v5))) == fields(VocabInfo.from_pretrained(str(tokenizer_dir)))
+    make_portable(saved_by_v5)
+    assert json.loads(config_file.read_text())["tokenizer_class"] == "PreTrainedTokenizerFast"
+    assert AutoTokenizer.from_pretrained(saved_by_v5)("Le patient")["input_ids"] == AutoTokenizer.from_pretrained(tokenizer_dir)("Le patient")["input_ids"]
+
+
 def test_preprocess_and_packed_dataset(data_prefix, tokenizer_dir):
     meta = json.loads(open(data_prefix + ".json").read())
     assert meta["dtype"] == "uint16" and meta["num_tokens"] > 10000

@@ -36,7 +36,7 @@ drbert/
   train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py  env_check.py   (points d'entrée)
 configs/  tokenizer/ preprocess/ pretrain/ debug/
 slurm/    scripts Jean Zay (tokenizer, prétraitement, pré-entraînement, chaînage, smoke test)
-tests/    64 tests (équivalence avec transformers, MoE, données, runs complets, DDP, signaux)
+tests/    66 tests (équivalence avec transformers, MoE, données, runs complets, DDP, signaux)
 ```
 
 ## Installation
@@ -159,8 +159,44 @@ sorties avec `transformers` et vérifie l'écart (~1e-6) :
 - pour le RTD, les embeddings GDES `E_G + E_Δ` sont fusionnés ;
 - `--part generator` exporte le générateur.
 
-Les modèles MoE n'ont pas d'équivalent dans `transformers` : on les recharge avec
-`drbert.export.load_native_model(<checkpoint>)`.
+**Modèles MoE.** `transformers` n'a pas de DeBERTa à experts. Un modèle MoE est donc exporté avec
+le code de ses classes (`trust_remote_code`) : `configuration_drbert_moe.py`,
+`modeling_drbert_moe.py`, plus `deberta.py` et `moe.py`, copiés du toolkit. Il se charge avec
+`AutoModel`, `AutoModelForMaskedLM`, `AutoModelForTokenClassification` ou
+`AutoModelForSequenceClassification`, en passant `trust_remote_code=True`.
+- L'export vérifie les sorties deux fois : en mémoire, puis une fois le modèle rechargé depuis le
+  dossier.
+- Le routage exporté est `dropless` : la sortie d'un token ne dépend pas des autres tokens du
+  batch.
+- Pendant le fine-tuning, la perte de la tâche inclut la perte auxiliaire des couches MoE, avec
+  les poids du pré-entraînement (`moe.aux_loss_weight` et `moe.z_loss_weight` dans
+  `config.json` ; mettez 0 pour l'enlever).
+- `drbert.export.load_native_model(<checkpoint>)` recharge toujours le modèle natif.
+
+**Évaluation avec [DrBenchmark](https://github.com/DrBenchmark/DrBenchmark).** Le dossier exporté
+s'utilise comme un modèle du Hub, sans téléchargement (mode hors ligne). On l'ajoute aux encodeurs
+de `models.yaml`, avec un chemin absolu, puis on le désigne par son nom court :
+
+```yaml
+encoders:
+  DrBERTv2-base: /chemin/absolu/drbertv2/hf/drbertv2-base
+```
+
+- Le chemin entre dans le nom des runs : choisissez-le définitivement avant de lancer les runs.
+  Écrivez-le en toutes lettres : un YAML ne remplace pas `$WORK`.
+- Un modèle MoE exécute son propre code. DrBenchmark ne l'accepte que si `config.yaml` le nomme,
+  par le même chemin absolu, sans `/` final. Sinon, DrBenchmark refuse le modèle et affiche la
+  ligne à ajouter :
+
+  ```yaml
+  trust_remote_code:
+    - /chemin/absolu/drbertv2/hf/drbertv2-base-moe
+  ```
+- DrBenchmark demande transformers < 5. Faites l'export dans un environnement qui respecte cette
+  contrainte, par exemple celui de DrBenchmark (il a tout ce que l'export utilise). Le
+  tokenizer est de toute façon écrit pour être relu par transformers 4 comme 5.
+- Les 34 tâches de DrBenchmark ont été vérifiées sur données synthétiques avec un discriminateur
+  RTD, un modèle MLM et un modèle MLM à experts exportés.
 
 ## Configuration YAML
 
@@ -262,7 +298,7 @@ fusionné `scaled_dot_product_attention`, ce qui évite de stocker la softmax.
 ## Tests
 
 ```bash
-python -m pytest tests -q        # 64 tests, ~1 min sur CPU
+python -m pytest tests -q        # 66 tests, ~1 min sur CPU
 ```
 
 Couverture :
@@ -287,7 +323,8 @@ Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premi
   générateur RTD de CamemBERTaV2 n'est pas documentée publiquement ; `rtd.yaml` suit DeBERTaV3
   (même largeur, moitié de la profondeur).
 - **ModernELECTRA** utilise StableAdamW sans écrêtage. Ici c'est AdamW avec écrêtage à 1.0.
-- **Export HF des modèles MoE** : pas encore disponible (il faudrait un modèle `trust_remote_code`).
+- **Export HF des modèles MoE** : testé avec transformers 4.57. Le code exporté vise aussi
+  transformers 5, sans y avoir été exécuté.
 - **Pistes de performance** :
   - FlexAttention pour calculer le biais DeBERTa sans matrice L×L ;
   - experts MoE en grouped-GEMM ;

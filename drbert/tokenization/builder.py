@@ -18,6 +18,7 @@ from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_toke
 from ..config import TokenizerTrainConfig, save_config
 from ..data.readers import expand_files, iter_documents
 from ..utils import get_logger
+from .vocab import make_portable
 
 log = get_logger()
 
@@ -208,6 +209,7 @@ def train_tokenizer(cfg: TokenizerTrainConfig) -> Path:
         padding_side="right",
     )
     hf_tok.save_pretrained(str(out))
+    make_portable(out)
     save_config(cfg, out / "drbert_tokenizer_config.yaml")
 
     sample = []

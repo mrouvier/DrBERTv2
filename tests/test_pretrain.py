@@ -53,6 +53,7 @@ def test_mlm_export_to_transformers(mlm_run, workdir):
     from drbert.export import export_to_hf
 
     out = export_to_hf(mlm_run, workdir / "hf" / "mlm")
+    assert json.loads((out / "tokenizer_config.json").read_text())["tokenizer_class"] == "PreTrainedTokenizerFast"
     model = AutoModelForMaskedLM.from_pretrained(out).eval()
     tok = AutoTokenizer.from_pretrained(out)
     enc = tok("Le patient présente une [MASK] artérielle.", return_tensors="pt")
@@ -75,6 +76,13 @@ def test_rtd_joint_gdes(workdir, tokenizer_dir, data_prefix):
 
     disc = export_to_hf(run, workdir / "hf" / "rtd-disc", part="discriminator")
     assert AutoModel.from_pretrained(disc).config.model_type == "deberta-v2"
+    # As DrBenchmark fine-tunes it: only the head of the task is new, words given one by one
+    from transformers import AutoModelForTokenClassification, AutoTokenizer
+
+    _, loading = AutoModelForTokenClassification.from_pretrained(disc, num_labels=3, output_loading_info=True)
+    assert sorted(loading["missing_keys"]) == ["classifier.bias", "classifier.weight"] and not loading["unexpected_keys"]
+    enc = AutoTokenizer.from_pretrained(disc)(["L'", "hôpital", "a", "admis", "le", "patient"], is_split_into_words=True)
+    assert enc.word_ids()[0] is None and enc.word_ids()[-1] is None and set(enc.word_ids()[1:-1]) == set(range(6))
     export_to_hf(run, workdir / "hf" / "rtd-gen", part="generator")
 
 
@@ -120,11 +128,38 @@ def test_moe_objectives(workdir, tokenizer_dir, data_prefix, objective_type, imp
                                max_steps=12, eval_every=6, save_every=12))
     train, _ = _train_logs(run)
     assert "moe_balance_loss" in train[-1] and train[-1]["moe_max_load"] >= 1.0
-    from drbert.export import export_to_hf, load_native_model
+    from drbert.export import MOE_CODE_FILES, export_to_hf, load_native_model
 
-    with pytest.raises(NotImplementedError):
-        export_to_hf(run, workdir / "hf" / "moe")
     assert load_native_model(run) is not None
+    # Exported with the code of its classes; the export compares the outputs, also once reloaded from the directory
+    out = export_to_hf(run, workdir / "hf" / f"moe-{objective_type}")
+    assert all((out / name).is_file() for name in MOE_CODE_FILES)
+    moe = json.loads((out / "config.json").read_text())["moe"]
+    assert moe["implementation"] == "dropless" and moe["layers"] == [0, 1] and moe["num_shared_experts"] == 1
+
+    # As DrBenchmark fine-tunes it: only the head of the task is new
+    from transformers import AutoModelForSequenceClassification, AutoModelForTokenClassification, AutoTokenizer
+
+    enc = AutoTokenizer.from_pretrained(out)(["Le patient présente une fièvre.", "Bilan normal."], padding=True,
+                                             return_tensors="pt")
+    model, loading = AutoModelForTokenClassification.from_pretrained(out, trust_remote_code=True, num_labels=3,
+                                                                     output_loading_info=True)
+    assert sorted(loading["missing_keys"]) == ["classifier.bias", "classifier.weight"]
+    labels = torch.zeros_like(enc["input_ids"])
+    model.train()  # no dropout in the tiny model: training only adds the auxiliary loss of the MoE layers
+    loss = model(**enc, labels=labels).loss
+    loss.backward()
+    assert model.deberta.encoder.layer[0].moe.w1.grad is not None
+    model.eval()
+    with torch.no_grad():
+        aux = model.deberta(enc["input_ids"], enc["attention_mask"]).aux_loss
+        assert torch.allclose(loss.detach(), model(**enc, labels=labels).loss + aux)
+    # Classes, regression and several classes per example
+    for num_labels, labels in ((3, torch.tensor([0, 2])), (1, torch.tensor([0.5, 1.0])), (2, torch.tensor([[1.0, 0.0], [1.0, 1.0]]))):
+        model = AutoModelForSequenceClassification.from_pretrained(out, trust_remote_code=True, num_labels=num_labels)
+        output = model(**enc, labels=labels)
+        assert output.logits.shape == (2, num_labels) and torch.isfinite(output.loss)
+        output.loss.backward()
 
 
 def test_ddp_two_processes(workdir, tokenizer_dir, data_prefix):
