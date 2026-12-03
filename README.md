@@ -36,7 +36,7 @@ drbert/
   train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py  env_check.py   (points d'entrée)
 configs/  tokenizer/ preprocess/ pretrain/ debug/
 slurm/    scripts Jean Zay (tokenizer, prétraitement, pré-entraînement, chaînage, smoke test)
-tests/    66 tests (équivalence avec transformers, MoE, données, runs complets, DDP, signaux)
+tests/    68 tests (équivalence avec transformers, MoE, données, runs complets, DDP, signaux)
 ```
 
 ## Installation
@@ -128,6 +128,7 @@ Avec `valid_every: 2000`, un document sur 2000 va dans `<prefix>_valid`. Avec N 
 
 ```bash
 sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm.yaml             # MLM
+sbatch slurm/jz_pretrain.slurm configs/pretrain/debertav3/mlm.yaml   # MLM, hyper-paramètres de DeBERTa-v3 Base
 sbatch slurm/jz_pretrain.slurm configs/pretrain/rtd.yaml             # RTD (DeBERTaV3 / CamemBERTaV2)
 
 sbatch slurm/jz_pretrain.slurm configs/pretrain/generator_mlm.yaml   # RTD+BWR (ModernELECTRA) : 1) générateur
@@ -298,7 +299,7 @@ fusionné `scaled_dot_product_attention`, ce qui évite de stocker la softmax.
 ## Tests
 
 ```bash
-python -m pytest tests -q        # 66 tests, ~1 min sur CPU
+python -m pytest tests -q        # 68 tests, ~1 min sur CPU
 ```
 
 Couverture :

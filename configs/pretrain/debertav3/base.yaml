@@ -1,0 +1,95 @@
+# =============================================================================
+# Base DeBERTa-v3 Base : architecture et hyper-paramètres de pré-entraînement de DeBERTaV3
+# (He et al.) pour la taille base. mlm.yaml (ce dossier) hérite de ce fichier.
+#
+# Tokens vus = max_steps x global_batch_size x max_seq_length
+#            = 500 000 x 8 192 x 512 ≈ 2 100 milliards de tokens
+# Le log de démarrage affiche le nombre d'époques prévu. Pour un run plus court, baissez
+# max_steps dès le départ : la décroissance linéaire du lr s'étale sur max_steps.
+#
+# Écart avec DeBERTa-v3 : le vocabulaire est celui du tokenizer (32k ici, 128k SentencePiece
+# dans le papier). Le changer demande un nouveau tokenizer, puis un nouveau prétraitement.
+# =============================================================================
+
+run_name: drbertv2-debertav3-base
+output_dir: $SCRATCH/drbertv2/runs/debertav3-base
+tokenizer: $WORK/drbertv2/tokenizers/wordpiece-32k
+
+data:
+  train:                             # préfixes produits par drbert.preprocess (glob autorisé)
+    - $SCRATCH/drbertv2/data/wordpiece-32k/train
+  valid:
+    - $SCRATCH/drbertv2/data/wordpiece-32k/train_valid
+  max_seq_length: 512
+  shuffle: true
+  random_offset: true                # décale les fenêtres à chaque époque
+  num_workers: 4
+  prefetch_factor: 4
+
+model:
+  vocab_size: null                   # null = taille du tokenizer arrondie au multiple ci-dessous
+  pad_vocab_multiple: 64
+  hidden_size: 768
+  embedding_size: null
+  num_hidden_layers: 12
+  num_attention_heads: 12
+  intermediate_size: 3072
+  hidden_act: gelu
+  hidden_dropout_prob: 0.1
+  attention_probs_dropout_prob: 0.1
+  # DeBERTa-v3 : 512. Cette valeur définit aussi les buckets de positions relatives
+  # (max_relative_positions = -1 -> max_position_embeddings).
+  max_position_embeddings: 512
+  relative_attention: true
+  position_buckets: 256
+  max_relative_positions: -1
+  pos_att_type: [p2c, c2p]
+  share_att_key: true
+  norm_rel_ebd: layer_norm
+  position_biased_input: false
+  layer_norm_eps: 1.0e-7
+  initializer_range: 0.02
+  attention_implementation: sdpa     # sdpa (noyau fusionné, moins de mémoire) | eager
+  gradient_checkpointing: false
+  moe:
+    enabled: false
+
+optimizer:
+  name: adamw
+  lr: 6.0e-4                         # DeBERTa-v3 Large : 3e-4
+  betas: [0.9, 0.98]
+  eps: 1.0e-6
+  weight_decay: 0.01
+  fused: true
+  lr_multipliers: {}
+
+scheduler:
+  type: linear                       # warmup linéaire, puis décroissance linéaire jusqu'à 0
+  warmup_steps: 10000
+  min_lr_ratio: 0.0
+
+training:
+  max_steps: 500000
+  global_batch_size: 8192            # séquences par pas d'optimisation, tous GPU confondus
+  micro_batch_size: 64               # séquences par GPU et par forward
+  # accumulation = global_batch_size / (micro_batch_size x nb_GPU), calculée automatiquement :
+  # 8 sur les 16 H100 de slurm/jz_pretrain.slurm. Le nombre de GPU doit diviser 128.
+  precision: bf16
+  grad_clip: 1.0
+  compile: false
+  tf32: true
+  seed: 42
+  log_every: 100
+  eval_every: 5000
+  eval_batches: 20
+  save_every: 2500
+  keep_last: 3
+  resume: auto                       # auto (dernier checkpoint de output_dir) | none | <chemin>
+  init_from: null
+
+logging:
+  tensorboard: true
+  jsonl: true
+  wandb: false
+  wandb_project: drbertv2
+  wandb_mode: offline

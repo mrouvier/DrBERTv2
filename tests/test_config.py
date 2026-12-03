@@ -32,7 +32,15 @@ def test_invalid_choice(tmp_path):
         load_config(PretrainConfig, path)
 
 
-@pytest.mark.parametrize("name", sorted(p.name for p in (ROOT_CONFIGS / "pretrain").glob("*.yaml")))
+PRETRAIN_DIR = ROOT_CONFIGS / "pretrain"
+# Every config that can be run: configs/pretrain and its sub-directories (debertav3/...), not the fragments
+PRETRAIN_CONFIGS = sorted(
+    path.relative_to(PRETRAIN_DIR).as_posix() for path in PRETRAIN_DIR.rglob("*.yaml")
+    if path.relative_to(PRETRAIN_DIR).parts[0] != "fragments"
+)
+
+
+@pytest.mark.parametrize("name", PRETRAIN_CONFIGS)
 def test_shipped_pretrain_configs_are_valid(name, monkeypatch):
     monkeypatch.setenv("SCRATCH", "/scratch")
     monkeypatch.setenv("WORK", "/work")

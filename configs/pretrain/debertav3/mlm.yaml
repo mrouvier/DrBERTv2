@@ -1,0 +1,20 @@
+# =============================================================================
+# MLM avec les hyper-paramètres de DeBERTa-v3 Base (base.yaml de ce dossier)
+#   sbatch slurm/jz_pretrain.slurm configs/pretrain/debertav3/mlm.yaml
+# DeBERTa-v3 est pré-entraîné en RTD + GDES : ce fichier garde sa recette d'optimisation,
+# avec l'objectif MLM.
+# =============================================================================
+inherit: base.yaml
+
+run_name: drbertv2-debertav3-base-mlm
+output_dir: $SCRATCH/drbertv2/runs/debertav3-base-mlm
+
+objective:
+  type: mlm
+  masking:
+    mask_prob: 0.15            # DeBERTa-v3 / BERT
+    mask_token_prob: 0.8       # 80 % [MASK]
+    random_token_prob: 0.1     # 10 % token aléatoire, 10 % inchangé
+    whole_word: false
+  mlm:
+    enhanced_mask_decoder: false   # true = EMD, la tête MLM de DeBERTa
