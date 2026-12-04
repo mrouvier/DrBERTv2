@@ -58,6 +58,13 @@ def test_tokenizer_saved_by_transformers_5(tokenizer_dir, tmp_path):
     assert AutoTokenizer.from_pretrained(saved_by_v5)("Le patient")["input_ids"] == AutoTokenizer.from_pretrained(tokenizer_dir)("Le patient")["input_ids"]
 
 
+def test_missing_tokenizer_directory_is_named(tmp_path):
+    """A path that does not exist is reported as such, not as a malformed name of the HuggingFace Hub."""
+    missing = tmp_path / "tokenizers" / "wordpiece-32k"
+    with pytest.raises(FileNotFoundError, match=f"Tokenizer directory not found: {missing}"):
+        VocabInfo.from_pretrained(str(missing))
+
+
 def test_preprocess_and_packed_dataset(data_prefix, tokenizer_dir):
     meta = json.loads(open(data_prefix + ".json").read())
     assert meta["dtype"] == "uint16" and meta["num_tokens"] > 10000

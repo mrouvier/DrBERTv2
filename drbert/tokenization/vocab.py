@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
@@ -19,12 +20,23 @@ def _tokenizer_class(path):
     return json.loads(config.read_text(encoding="utf-8")).get("tokenizer_class")
 
 
+def _is_local_path(path: str) -> bool:
+    """A path of the disk, which no name of the HuggingFace Hub (`name`, `namespace/name`) can be."""
+    return os.path.isabs(path) or path.startswith((".", "~")) or path.count("/") > 1
+
+
 def load_tokenizer(path):
     """A fast tokenizer, whichever version of transformers saved it: the generic class is loaded by name."""
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
+    path = str(path)
+    if _is_local_path(path) and not os.path.isdir(path):
+        # transformers would take the path for a name of the Hub, and only say that this name is malformed
+        raise FileNotFoundError(
+            f"Tokenizer directory not found: {path}. It is the `tokenizer` of the config, the output_dir of drbert.train_tokenizer"
+        )
     if _tokenizer_class(path) in GENERIC_TOKENIZER_CLASSES:
-        return PreTrainedTokenizerFast.from_pretrained(str(path))
+        return PreTrainedTokenizerFast.from_pretrained(path)
     return AutoTokenizer.from_pretrained(path, use_fast=True)
 
 
