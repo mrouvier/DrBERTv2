@@ -161,6 +161,17 @@ def test_moe_objectives(workdir, tokenizer_dir, data_prefix, objective_type, imp
         assert output.logits.shape == (2, num_labels) and torch.isfinite(output.loss)
         output.loss.backward()
 
+    # moe.freeze: the MoE layers (router, experts, shared expert) keep their weights, the rest of the model learns
+    config = json.loads((out / "config.json").read_text())
+    config["moe"]["freeze"] = True
+    (out / "config.json").write_text(json.dumps(config))
+    model = AutoModelForTokenClassification.from_pretrained(out, trust_remote_code=True, num_labels=3)
+    model.train()
+    model(**enc, labels=torch.zeros_like(enc["input_ids"])).loss.backward()
+    layer = model.deberta.encoder.layer[0]
+    assert all(not p.requires_grad and p.grad is None for p in layer.moe.parameters())
+    assert layer.attention.self.query_proj.weight.grad is not None and model.classifier.weight.grad is not None
+
 
 def test_ddp_two_processes(workdir, tokenizer_dir, data_prefix):
     """torchrun with 2 CPU processes (gloo): RTD+BWR with MoE, parameters must stay synchronised."""

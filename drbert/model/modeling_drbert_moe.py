@@ -10,6 +10,9 @@ copies the files that this one imports: moe.py is imported here for that reason 
 
 While a task is trained, its loss includes the auxiliary loss of the MoE layers, weighted as in
 pre-training (``moe.aux_loss_weight`` and ``moe.z_loss_weight`` of config.json, 0 to leave it out).
+With ``moe.freeze`` true in config.json, the MoE layers (router and experts) are not trained: their
+weights are loaded with ``requires_grad`` False, which the Trainer leaves out of its optimizer, and
+only the other weights and the head of the task learn.
 """
 from __future__ import annotations
 
@@ -110,6 +113,20 @@ class DrBertMoEPreTrainedModel(PreTrainedModel):
         elif isinstance(module, MaskedLMHead):
             init.zeros_(module.bias)
 
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        loaded = super().from_pretrained(*args, **kwargs)
+        # transformers >= 5 loads every weight with requires_grad True: the MoE layers are frozen again
+        (loaded[0] if isinstance(loaded, tuple) else loaded)._freeze_moe_layers()
+        return loaded
+
+    def _freeze_moe_layers(self):
+        """With ``moe.freeze``, the MoE layers do not require gradients: the Trainer leaves them out of its optimizer."""
+        if self.config.moe.get("freeze"):  # absent from the config.json of the exports made before the option
+            for module in self.modules():
+                if isinstance(module, MoEFeedForward):
+                    module.requires_grad_(False)
+
     def _return_dict(self, return_dict):
         return return_dict if return_dict is not None else getattr(self.config, "use_return_dict", True)
 
@@ -133,6 +150,7 @@ class DrBertMoEModel(DrBertMoEPreTrainedModel):
         self.embeddings = DebertaEmbeddings(cfg)
         self.encoder = DebertaEncoder(cfg)
         self.post_init()
+        self._freeze_moe_layers()
 
     def get_input_embeddings(self):
         return self.embeddings.word_embeddings
