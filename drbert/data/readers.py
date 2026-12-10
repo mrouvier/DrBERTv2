@@ -7,7 +7,7 @@ import io
 import json
 import os
 import random
-from typing import Iterable, Iterator, List, Optional
+from typing import Any, Iterable, Iterator, List, Optional, Tuple
 
 from ..config import CorpusConfig
 
@@ -56,17 +56,17 @@ def _open_text(path: str):
     return open(path, encoding="utf-8", errors="replace")
 
 
-def _iter_txt(path: str, mode: str) -> Iterator[str]:
+def _txt_records(path: str, mode: str) -> Iterator[Tuple[str, str]]:
     with _open_text(path) as f:
         if mode == "file":
             text = f.read()
             if text.strip():
-                yield text
+                yield text, text
         elif mode == "line":
             for line in f:
                 line = line.rstrip("\r\n")
                 if line.strip():
-                    yield line
+                    yield line, line
         else:  # paragraph: documents separated by blank lines
             buffer: List[str] = []
             for line in f:
@@ -74,13 +74,15 @@ def _iter_txt(path: str, mode: str) -> Iterator[str]:
                 if line.strip():
                     buffer.append(line)
                 elif buffer:
-                    yield "\n".join(buffer)
+                    text = "\n".join(buffer)
+                    yield text, text
                     buffer = []
             if buffer:
-                yield "\n".join(buffer)
+                text = "\n".join(buffer)
+                yield text, text
 
 
-def _iter_jsonl(path: str, field: str) -> Iterator[str]:
+def _jsonl_records(path: str, field: str) -> Iterator[Tuple[str, str]]:
     with _open_text(path) as f:
         for line in f:
             if not line.strip():
@@ -88,28 +90,36 @@ def _iter_jsonl(path: str, field: str) -> Iterator[str]:
             obj = json.loads(line)
             text = obj.get(field) if isinstance(obj, dict) else None
             if isinstance(text, str) and text:
-                yield text
+                yield text, line.rstrip("\r\n")
 
 
-def _iter_parquet(path: str, field: str) -> Iterator[str]:
+def _parquet_records(path: str, field: str) -> Iterator[Tuple[str, int]]:
     try:
         import pyarrow.parquet as pq
     except ImportError as exc:  # pragma: no cover
         raise ImportError("Reading parquet files requires `pyarrow`") from exc
     parquet_file = pq.ParquetFile(path)
+    row = 0
     for batch in parquet_file.iter_batches(columns=[field], batch_size=4096):
         for text in batch.column(0).to_pylist():
             if isinstance(text, str) and text:
-                yield text
+                yield text, row
+            row += 1
+
+
+def iter_records(path: str, cfg: CorpusConfig) -> Iterator[Tuple[str, Any]]:
+    """(text, record) of each document of a file. The record is what writes the document back (dedup):
+    its text (txt), its line (jsonl, with all its fields) or its row index (parquet)."""
+    fmt = cfg.format if cfg.format != "auto" else detect_format(path)
+    if fmt == "txt":
+        return _txt_records(path, cfg.txt_mode)
+    if fmt == "jsonl":
+        return _jsonl_records(path, cfg.text_field)
+    return _parquet_records(path, cfg.text_field)
 
 
 def iter_file(path: str, cfg: CorpusConfig) -> Iterator[str]:
-    fmt = cfg.format if cfg.format != "auto" else detect_format(path)
-    if fmt == "txt":
-        return _iter_txt(path, cfg.txt_mode)
-    if fmt == "jsonl":
-        return _iter_jsonl(path, cfg.text_field)
-    return _iter_parquet(path, cfg.text_field)
+    return (text for text, _ in iter_records(path, cfg))
 
 
 def iter_documents(cfg: CorpusConfig, files: Optional[List[str]] = None) -> Iterator[str]:

@@ -328,6 +328,36 @@ class PreprocessConfig:
     log_every: int = 50  # batches
 
 
+@dataclass
+class DedupConfig:
+    """Removal of the exact and near duplicates of a raw corpus (python -m drbert.dedup)."""
+
+    corpus: CorpusConfig = field(default_factory=CorpusConfig)  # files, format, text_field, txt_mode
+    output_dir: str = ""  # the corpus without its duplicates: same relative paths, formats and compression
+    report_dir: Optional[str] = None  # report.json and examples.md (default: <output_dir>_report)
+    exact: bool = True  # same text once its whitespace is normalised
+    near: bool = True  # MinHash LSH on word n-grams
+    ngram: int = 5  # words per shingle (Lee et al. 2022: 5)
+    num_perm: int = 256  # MinHash hash functions
+    threshold: float = 0.7  # Jaccard similarity for which bands x rows are chosen (detection curve logged)
+    normalize_numbers: bool = True  # numbers -> 0 before shingling: templates that differ by their values match
+    seed: int = 0
+    num_workers: int = 0  # processes (0: the CPUs available to the job)
+    num_examples: int = 20  # duplicate groups shown in examples.md
+
+    def __post_init__(self):
+        if not (self.exact or self.near):
+            raise ConfigError("dedup: enable exact and/or near")
+        if self.ngram < 1:
+            raise ConfigError("dedup.ngram must be >= 1")
+        if self.num_perm < 2:
+            raise ConfigError("dedup.num_perm must be >= 2")
+        if not 0.0 < self.threshold < 1.0:
+            raise ConfigError("dedup.threshold must be in (0, 1)")
+        if self.num_workers < 0:
+            raise ConfigError("dedup.num_workers must be >= 0")
+
+
 # =============================================================================
 # Model schemas
 # =============================================================================
