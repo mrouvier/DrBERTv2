@@ -1,0 +1,14 @@
+# =============================================================================
+# MLM, sous-couches en pre-norm : la référence de mlm_hc.yaml et mlm_mhc.yaml
+#   bash slurm/jz_chain.sh 8 slurm/jz_pretrain.slurm configs/pretrain/mlm_prenorm.yaml
+# CamemBERTaV2 (mlm.yaml) est en post-norm : x = LN(x + f(x)). HC et mHC sont définis en
+# pre-norm : x = x + f(LN(x)), et une LayerNorm après la dernière couche. Ce run sépare l'effet
+# du passage en pre-norm de celui des flux multiples.
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-prenorm
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-prenorm
+
+model:
+  residual: pre_norm             # post_norm (CamemBERTaV2) | pre_norm | hc | mhc

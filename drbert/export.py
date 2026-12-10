@@ -6,9 +6,10 @@ names of ``transformers.DebertaV2Model``). Parts:
 * ``discriminator`` : RTD / RTD+BWR run -> DebertaV2Model (GDES / ES embeddings merged)
 * ``generator``     : RTD / RTD+BWR run -> DebertaV2ForMaskedLM
 
-transformers has no DeBERTa with Mixture-of-Experts layers: MoE models are exported with the code of
-their classes (``trust_remote_code``, see model/modeling_drbert_moe.py), as DrBertMoEForMaskedLM or
-DrBertMoEModel, which AutoModelForTokenClassification / ForSequenceClassification also load.
+transformers has no DeBERTa with Mixture-of-Experts layers, pre-norm or hyper-connections: those models
+are exported with the code of their classes (``trust_remote_code``, see model/modeling_drbert_moe.py),
+as DrBertMoEForMaskedLM or DrBertMoEModel, which AutoModelForTokenClassification /
+ForSequenceClassification also load.
 """
 from __future__ import annotations
 
@@ -31,9 +32,10 @@ log = get_logger()
 
 HF_ACT = {"gelu": "gelu", "gelu_tanh": "gelu_pytorch_tanh", "gelu_new": "gelu_pytorch_tanh", "relu": "relu", "silu": "silu"}
 
-# The code shipped with an exported MoE model, and the classes that its config.json names
+# The code shipped with a model exported with its code (MoE, pre-norm, hyper-connections), and the
+# classes that its config.json names
 MOE_CODE_DIR = Path(__file__).resolve().parent / "model"
-MOE_CODE_FILES = ("configuration_drbert_moe.py", "modeling_drbert_moe.py", "deberta.py", "moe.py")
+MOE_CODE_FILES = ("configuration_drbert_moe.py", "modeling_drbert_moe.py", "deberta.py", "moe.py", "hyper_connections.py")
 MOE_AUTO_MAP = {
     "AutoConfig": "configuration_drbert_moe.DrBertMoEConfig",
     "AutoModel": "modeling_drbert_moe.DrBertMoEModel",
@@ -114,8 +116,13 @@ def extract_part(checkpoint, part: str = "auto"):
     return cfg.model, part, backbone, None, info, cfg
 
 
+def needs_custom_code(model_cfg: ModelConfig) -> bool:
+    """transformers' DebertaV2Model computes the dense post-norm encoder only."""
+    return model_cfg.moe.enabled or model_cfg.residual != "post_norm"
+
+
 def to_moe_config(model_cfg: ModelConfig):
-    """The Hugging Face config of an exported MoE model (configuration_drbert_moe.py)."""
+    """The Hugging Face config of a model exported with its code (configuration_drbert_moe.py)."""
     from .model.configuration_drbert_moe import DrBertMoEConfig
 
     n, moe = model_cfg.num_hidden_layers, model_cfg.moe
@@ -140,6 +147,8 @@ def to_moe_config(model_cfg: ModelConfig):
         layer_norm_eps=model_cfg.layer_norm_eps,
         initializer_range=model_cfg.initializer_range,
         attention_implementation=model_cfg.attention_implementation,
+        residual=model_cfg.residual,
+        hyper_connections=dataclasses.asdict(model_cfg.hyper_connections),
         moe={
             "num_experts": moe.num_experts,
             "top_k": moe.top_k,
@@ -208,12 +217,12 @@ def export_to_hf(checkpoint, output_dir, part: str = "auto", tokenizer: Optional
     model_cfg, part, backbone_state, head_state, info, run_cfg = extract_part(checkpoint, part)
     tokenizer_path = tokenizer or run_cfg.tokenizer
     vocab = VocabInfo.from_pretrained(tokenizer_path)
-    is_moe = model_cfg.moe.enabled
-    if is_moe:
-        if model_cfg.moe.implementation != "dropless":
-            # With the capacity of the experts, the output of a token would depend on the other tokens of its batch
-            log.info("MoE layers exported with dropless routing (pre-trained with %s)", model_cfg.moe.implementation)
-            model_cfg = dataclasses.replace(model_cfg, moe=dataclasses.replace(model_cfg.moe, implementation="dropless"))
+    custom_code = needs_custom_code(model_cfg)
+    if model_cfg.moe.enabled and model_cfg.moe.implementation != "dropless":
+        # With the capacity of the experts, the output of a token would depend on the other tokens of its batch
+        log.info("MoE layers exported with dropless routing (pre-trained with %s)", model_cfg.moe.implementation)
+        model_cfg = dataclasses.replace(model_cfg, moe=dataclasses.replace(model_cfg.moe, implementation="dropless"))
+    if custom_code:
         hf_model, hf_state = _moe_model(model_cfg, backbone_state, head_state)
     else:
         hf_model, hf_state = _dense_model(model_cfg, vocab, backbone_state, head_state)
@@ -242,13 +251,13 @@ def export_to_hf(checkpoint, output_dir, part: str = "auto", tokenizer: Optional
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     hf_model.save_pretrained(str(output_dir))
-    if is_moe:
+    if custom_code:
         for name in MOE_CODE_FILES:
             shutil.copyfile(MOE_CODE_DIR / name, output_dir / name)
     load_tokenizer(tokenizer_path).save_pretrained(str(output_dir))
     make_portable(output_dir)  # DrBenchmark loads it with transformers < 5
 
-    if verify and is_moe:
+    if verify and custom_code:
         # The model as transformers loads it from the directory, with the code that was copied there
         from transformers import AutoModel, AutoModelForMaskedLM
 

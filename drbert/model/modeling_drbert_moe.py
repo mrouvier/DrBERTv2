@@ -1,12 +1,14 @@
-"""Hugging Face models of the exported MoE checkpoints: a DeBERTa-v2/v3 encoder in which the
-feed-forward layer of some layers is a Mixture of Experts (top-k routing).
+"""Hugging Face models of the checkpoints exported with their code: a DeBERTa-v2/v3 encoder in which
+the feed-forward layer of some layers is a Mixture of Experts (top-k routing), and/or with pre-norm or
+hyper-connections (HC, mHC) around its sub-layers (``residual`` in config.json).
 
     model = AutoModelForTokenClassification.from_pretrained(path, trust_remote_code=True, num_labels=9)
 
-Shipped with the exported models, with configuration_drbert_moe.py, deberta.py and moe.py: the
-encoder is the one of the toolkit, so that the exported model computes what was pre-trained. These
-files only import each other, by relative imports, which transformers copies next to this one (it
-copies the files that this one imports: moe.py is imported here for that reason too).
+Shipped with the exported models, with configuration_drbert_moe.py, deberta.py, moe.py and
+hyper_connections.py: the encoder is the one of the toolkit, so that the exported model computes what
+was pre-trained. These files only import each other, by relative imports, which transformers copies next
+to this one (it copies the files that this one imports: moe.py and hyper_connections.py are imported
+here for that reason too).
 
 While a task is trained, its loss includes the auxiliary loss of the MoE layers, weighted as in
 pre-training (``moe.aux_loss_weight`` and ``moe.z_loss_weight`` of config.json, 0 to leave it out).
@@ -28,6 +30,7 @@ from transformers.modeling_outputs import BaseModelOutput, MaskedLMOutput, Seque
 
 from .configuration_drbert_moe import DrBertMoEConfig
 from .deberta import ACT2FN, DebertaEmbeddings, DebertaEncoder
+from .hyper_connections import HyperConnection
 from .moe import MoEFeedForward, weighted_auxiliary_loss
 
 try:  # transformers >= 5: these functions leave alone the weights that were loaded
@@ -65,6 +68,8 @@ def backbone_config(config: DrBertMoEConfig) -> SimpleNamespace:
         pad_token_id=config.pad_token_id,
         attention_implementation=config.attention_implementation,
         gradient_checkpointing=False,  # gradient_checkpointing_enable() sets it on the encoder
+        residual=getattr(config, "residual", "post_norm"),
+        hyper_connections=SimpleNamespace(**config.hyper_connections),
         moe=SimpleNamespace(
             num_experts=moe["num_experts"],
             top_k=moe["top_k"],
@@ -112,6 +117,8 @@ class DrBertMoEPreTrainedModel(PreTrainedModel):
             init.zeros_(module.w2_bias)
         elif isinstance(module, MaskedLMHead):
             init.zeros_(module.bias)
+        elif isinstance(module, HyperConnection):
+            pass  # its weights are set by its constructor (connections close to the identity)
 
     @classmethod
     def from_pretrained(cls, *args, **kwargs):

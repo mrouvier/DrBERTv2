@@ -367,6 +367,26 @@ class MoEConfig:
         return (index + 1) % self.every_n_layers == 0
 
 
+RESIDUALS = ("post_norm", "pre_norm", "hc", "mhc")
+
+
+@dataclass
+class HyperConnectionsConfig:
+    """Hyper-connections (``model.residual: hc | mhc``): ``rate`` residual streams instead of one."""
+
+    rate: int = 4  # n, the number of residual streams (expansion rate)
+    dynamic: bool = True  # connections computed from each token (DHC, mHC); false: static connections (SHC)
+    gate_init: float = 0.01  # initial scale of the dynamic part: s_alpha and s_beta (hc), alpha (mhc)
+    sinkhorn_iterations: int = 20  # mhc: Sinkhorn-Knopp iterations making H^res doubly stochastic
+    scale_output_init: bool = True  # init std of the sub-layer output projections x sqrt(rate) (HC paper, Sec. 4)
+
+    def __post_init__(self):
+        if self.rate < 1:
+            raise ConfigError("model.hyper_connections.rate must be >= 1")
+        if self.sinkhorn_iterations < 1:
+            raise ConfigError("model.hyper_connections.sinkhorn_iterations must be >= 1")
+
+
 @dataclass
 class ModelConfig:
     """DeBERTa-v2/v3 encoder (defaults = DeBERTaV3-base / CamemBERTaV2-base)."""
@@ -394,11 +414,18 @@ class ModelConfig:
     pad_token_id: int = 0
     attention_implementation: str = "sdpa"  # sdpa (fused kernel, less memory) | eager
     gradient_checkpointing: bool = False
+    # Around each sub-layer (attention, FFN):
+    #   post_norm : x = LN(x + f(x))              DeBERTa / CamemBERTaV2
+    #   pre_norm  : x = x + f(LN(x))              + LayerNorm after the last layer
+    #   hc / mhc  : pre_norm with `hyper_connections.rate` residual streams (Hyper-Connections / mHC)
+    residual: str = "post_norm"
+    hyper_connections: HyperConnectionsConfig = field(default_factory=HyperConnectionsConfig)
     moe: MoEConfig = field(default_factory=MoEConfig)
 
     def __post_init__(self):
         if self.hidden_size % self.num_attention_heads != 0:
             raise ConfigError("model.hidden_size must be a multiple of model.num_attention_heads")
+        _check_choice("model.residual", self.residual, RESIDUALS)
         for t in self.pos_att_type:
             _check_choice("model.pos_att_type", t, ("c2p", "p2c"))
         _check_choice("model.attention_implementation", self.attention_implementation, ("eager", "sdpa"))

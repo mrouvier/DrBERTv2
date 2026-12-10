@@ -1,8 +1,9 @@
-"""Hugging Face configuration of the exported MoE models: a DeBERTa-v2/v3 encoder in which the
-feed-forward layer of some layers is a Mixture of Experts.
+"""Hugging Face configuration of the models exported with their code: a DeBERTa-v2/v3 encoder in which
+the feed-forward layer of some layers is a Mixture of Experts, and/or with pre-norm or hyper-connections
+around its sub-layers (``residual``).
 
-Shipped with the exported models (``trust_remote_code``), with modeling_drbert_moe.py, deberta.py
-and moe.py: it imports nothing from the toolkit.
+Shipped with the exported models (``trust_remote_code``), with modeling_drbert_moe.py, deberta.py,
+moe.py and hyper_connections.py: it imports nothing from the toolkit.
 """
 from transformers import PretrainedConfig
 
@@ -22,6 +23,15 @@ MOE_DEFAULTS = {
     "z_loss_weight": 0.001,
     # True: the MoE layers (router and experts) keep their pre-trained weights while a task is trained
     "freeze": False,
+}
+
+# The hyper-connections, as the toolkit's model.hyper_connections says (used with residual hc or mhc)
+HYPER_CONNECTIONS_DEFAULTS = {
+    "rate": 4,
+    "dynamic": True,
+    "gate_init": 0.01,
+    "sinkhorn_iterations": 20,
+    "scale_output_init": True,
 }
 
 
@@ -50,6 +60,8 @@ class DrBertMoEConfig(PretrainedConfig):
         layer_norm_eps=1e-7,
         initializer_range=0.02,
         attention_implementation="sdpa",
+        residual="post_norm",
+        hyper_connections=None,
         moe=None,
         pooler_hidden_size=None,
         pooler_dropout=0.0,
@@ -78,6 +90,8 @@ class DrBertMoEConfig(PretrainedConfig):
         self.layer_norm_eps = layer_norm_eps
         self.initializer_range = initializer_range
         self.attention_implementation = attention_implementation
+        self.residual = residual  # post_norm | pre_norm | hc | mhc (absent from the exports made before: post_norm)
+        self.hyper_connections = {**HYPER_CONNECTIONS_DEFAULTS, **(hyper_connections or {})}
         self.moe = {**MOE_DEFAULTS, **(moe or {})}
         self.pooler_hidden_size = pooler_hidden_size or hidden_size
         self.pooler_dropout = pooler_dropout

@@ -9,8 +9,13 @@ are purely implementation choices:
   ``F.scaled_dot_product_attention`` (fused memory-efficient kernel, no stored softmax);
 * any FFN can be replaced by a Mixture-of-Experts layer (``model.moe``).
 
-This file and moe.py are shipped with the exported MoE models, whose Hugging Face code
-(modeling_drbert_moe.py) builds the encoder with them: they import nothing else from the toolkit.
+``model.residual`` chooses the connection around each sub-layer (attention, FFN): ``post_norm``
+(DeBERTa, the only one that transformers' DebertaV2Model computes), ``pre_norm``, or the
+hyper-connections ``hc`` / ``mhc`` (hyper_connections.py), pre-norm with several residual streams.
+
+This file, moe.py and hyper_connections.py are shipped with the models exported with their code
+(MoE, pre-norm, hyper-connections), whose Hugging Face code (modeling_drbert_moe.py) builds the
+encoder with them: they import nothing else from the toolkit.
 """
 from __future__ import annotations
 
@@ -23,11 +28,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .hyper_connections import HyperConnection
 from .moe import MoEFeedForward
 
 # A drbert.config.ModelConfig, or any object with its attributes (the exported MoE models build one
 # from their Hugging Face config). Not imported: see the module docstring.
 ModelConfig = Any
+HYPER_CONNECTIONS = ("hc", "mhc")
 
 
 def _gelu_tanh(x: torch.Tensor) -> torch.Tensor:
@@ -167,21 +174,27 @@ class DisentangledSelfAttention(nn.Module):
 
 
 class DebertaSelfOutput(nn.Module):
-    def __init__(self, cfg: ModelConfig):
+    """dense -> dropout, then post-norm: LayerNorm(+ input). Without ``with_norm`` (pre-norm), the
+    residual connection is left to the layer."""
+
+    def __init__(self, cfg: ModelConfig, with_norm: bool = True):
         super().__init__()
         self.dense = nn.Linear(cfg.hidden_size, cfg.hidden_size)
-        self.LayerNorm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
+        self.LayerNorm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps) if with_norm else None
         self.dropout = nn.Dropout(cfg.hidden_dropout_prob)
 
-    def forward(self, hidden_states, input_tensor):
-        return self.LayerNorm(self.dropout(self.dense(hidden_states)) + input_tensor)
+    def forward(self, hidden_states, input_tensor=None):
+        hidden_states = self.dropout(self.dense(hidden_states))
+        if self.LayerNorm is None:
+            return hidden_states
+        return self.LayerNorm(hidden_states + input_tensor)
 
 
 class DebertaAttention(nn.Module):
-    def __init__(self, cfg: ModelConfig):
+    def __init__(self, cfg: ModelConfig, with_norm: bool = True):
         super().__init__()
         self.self = DisentangledSelfAttention(cfg)
-        self.output = DebertaSelfOutput(cfg)
+        self.output = DebertaSelfOutput(cfg, with_norm)
 
     def forward(self, hidden_states, key_mask, rel_index, rel_embeddings, query_states=None):
         context = self.self(hidden_states, key_mask, rel_index, rel_embeddings, query_states)
@@ -199,22 +212,35 @@ class DebertaIntermediate(nn.Module):
 
 
 class DebertaOutput(nn.Module):
-    def __init__(self, cfg: ModelConfig, with_dense: bool = True):
+    """Second linear of the FFN (absent after MoE experts) -> dropout, then post-norm as DebertaSelfOutput."""
+
+    def __init__(self, cfg: ModelConfig, with_dense: bool = True, with_norm: bool = True):
         super().__init__()
         self.dense = nn.Linear(cfg.intermediate_size, cfg.hidden_size) if with_dense else None
-        self.LayerNorm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
+        self.LayerNorm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps) if with_norm else None
         self.dropout = nn.Dropout(cfg.hidden_dropout_prob)
 
-    def forward(self, hidden_states, input_tensor):
+    def forward(self, hidden_states, input_tensor=None):
         if self.dense is not None:
             hidden_states = self.dense(hidden_states)
-        return self.LayerNorm(self.dropout(hidden_states) + input_tensor)
+        hidden_states = self.dropout(hidden_states)
+        if self.LayerNorm is None:
+            return hidden_states
+        return self.LayerNorm(hidden_states + input_tensor)
 
 
 class DebertaLayer(nn.Module):
-    def __init__(self, cfg: ModelConfig, use_moe: bool = False):
+    """Attention then FFN (or MoE), with the connection of ``cfg.residual`` around each of them.
+
+    ``index`` is the position of the layer in the encoder (hyper-connections: which stream each
+    sub-layer reads at initialisation).
+    """
+
+    def __init__(self, cfg: ModelConfig, use_moe: bool = False, index: int = 0):
         super().__init__()
-        self.attention = DebertaAttention(cfg)
+        self.residual = cfg.residual
+        post_norm = self.residual == "post_norm"
+        self.attention = DebertaAttention(cfg, with_norm=post_norm)
         self.use_moe = use_moe
         if use_moe:
             moe = cfg.moe
@@ -231,17 +257,61 @@ class DebertaLayer(nn.Module):
                 num_shared_experts=moe.num_shared_experts,
                 initializer_range=cfg.initializer_range,
             )
-            self.output = DebertaOutput(cfg, with_dense=False)
+            self.output = DebertaOutput(cfg, with_dense=False, with_norm=post_norm)
         else:
             self.intermediate = DebertaIntermediate(cfg)
-            self.output = DebertaOutput(cfg)
+            self.output = DebertaOutput(cfg, with_norm=post_norm)
+        if not post_norm:  # pre-norm: each sub-layer normalises its input
+            self.attention_norm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
+            self.ffn_norm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
+        if self.residual in HYPER_CONNECTIONS:
+            hc = cfg.hyper_connections
+            options = dict(kind=self.residual, dynamic=hc.dynamic, gate_init=hc.gate_init,
+                           sinkhorn_iterations=hc.sinkhorn_iterations, eps=cfg.layer_norm_eps)
+            self.attention_hc = HyperConnection(cfg.hidden_size, hc.rate, 2 * index, **options)
+            self.ffn_hc = HyperConnection(cfg.hidden_size, hc.rate, 2 * index + 1, **options)
+
+    def output_projections(self) -> List[torch.Tensor]:
+        """The weights that write to the residual stream: attention output, second linear of the FFN or experts."""
+        weights = [self.attention.output.dense.weight]
+        if self.use_moe:
+            weights.append(self.moe.w2)
+            if self.moe.shared_out is not None:
+                weights.append(self.moe.shared_out.weight)
+        else:
+            weights.append(self.output.dense.weight)
+        return weights
+
+    def _feed_forward(self, hidden_states, token_mask):
+        if self.use_moe:
+            return self.moe(hidden_states, token_mask)
+        return self.intermediate(hidden_states), None
 
     def forward(self, hidden_states, key_mask, rel_index, rel_embeddings, query_states=None, token_mask=None):
-        attention_output = self.attention(hidden_states, key_mask, rel_index, rel_embeddings, query_states)
-        if self.use_moe:
-            ffn, aux = self.moe(attention_output, token_mask)
+        """hidden_states: [B, L, C], or the streams [B, L, n, C] with hyper-connections. Returns (output, MoE aux or None)."""
+        if self.residual == "post_norm":
+            attention_output = self.attention(hidden_states, key_mask, rel_index, rel_embeddings, query_states)
+            ffn, aux = self._feed_forward(attention_output, token_mask)
             return self.output(ffn, attention_output), aux
-        return self.output(self.intermediate(attention_output), attention_output), None
+        if query_states is not None:
+            raise ValueError("The Enhanced Mask Decoder (query_states) needs model.residual: post_norm")
+
+        def attention(x):
+            return self.attention(self.attention_norm(x), key_mask, rel_index, rel_embeddings)
+
+        def feed_forward(x):
+            ffn, aux = self._feed_forward(self.ffn_norm(x), token_mask)
+            return self.output(ffn), aux
+
+        if self.residual == "pre_norm":
+            hidden_states = hidden_states + attention(hidden_states)
+            ffn, aux = feed_forward(hidden_states)
+            return hidden_states + ffn, aux
+        x, mix, post = self.attention_hc.width(hidden_states)
+        streams = self.attention_hc.depth(hidden_states, mix, post, attention(x))
+        x, mix, post = self.ffn_hc.width(streams)
+        ffn, aux = feed_forward(x)
+        return self.ffn_hc.depth(streams, mix, post, ffn), aux
 
 
 class DebertaEmbeddings(nn.Module):
@@ -293,13 +363,17 @@ class DebertaEncoder(nn.Module):
         super().__init__()
         self.config = cfg
         n = cfg.num_hidden_layers
-        self.layer = nn.ModuleList([DebertaLayer(cfg, cfg.moe.is_moe_layer(i, n)) for i in range(n)])
+        self.layer = nn.ModuleList([DebertaLayer(cfg, cfg.moe.is_moe_layer(i, n), i) for i in range(n)])
         self.relative_attention = cfg.relative_attention
         if self.relative_attention:
             self.rel_embeddings = nn.Embedding(cfg.pos_ebd_size * 2, cfg.hidden_size)
         self.norm_rel_ebd = [x.strip() for x in cfg.norm_rel_ebd.lower().split("|")]
         if "layer_norm" in self.norm_rel_ebd:
             self.LayerNorm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
+        self.residual = cfg.residual
+        self.num_streams = cfg.hyper_connections.rate if self.residual in HYPER_CONNECTIONS else 1
+        if self.residual != "post_norm":  # pre-norm: the residual stream is normalised after the last layer
+            self.final_norm = nn.LayerNorm(cfg.hidden_size, eps=cfg.layer_norm_eps)
         self.gradient_checkpointing = cfg.gradient_checkpointing
 
     def get_rel_embedding(self) -> Optional[torch.Tensor]:
@@ -323,14 +397,29 @@ class DebertaEncoder(nn.Module):
         context = EncoderContext(key_mask, token_mask, rel_index, self.get_rel_embedding())
         layers = self.layer[:-1] if skip_last_layer else self.layer
         all_hidden = [hidden_states] if output_hidden_states else None
+        hyper = self.residual in HYPER_CONNECTIONS
+        if hyper:  # the embedding is copied into the n streams [B, L, n, C], kept in float32
+            hidden_states = hidden_states.float().unsqueeze(-2).expand(-1, -1, self.num_streams, -1).contiguous()
         aux = []
         for layer in layers:
             hidden_states, layer_aux = self.run_layer(layer, hidden_states, context)
             if layer_aux is not None:
                 aux.append(layer_aux)
             if all_hidden is not None:
-                all_hidden.append(hidden_states)
+                all_hidden.append(self.merge_streams(hidden_states) if hyper else hidden_states)
+        if self.residual != "post_norm":
+            if hyper:
+                hidden_states = self.merge_streams(hidden_states)
+            hidden_states = self.final_norm(hidden_states.to(self.final_norm.weight.dtype))
+            if all_hidden is not None:
+                all_hidden[-1] = hidden_states  # as in the pre-norm models of transformers: the last one is normalised
         return EncoderOutput(hidden_states, all_hidden, aux, context)
+
+    @staticmethod
+    def merge_streams(streams: torch.Tensor) -> torch.Tensor:
+        """The mean of the streams. HC sums them: the same output through the final LayerNorm (up to its eps),
+        and hidden states on the scale of one stream (equal to those of pre_norm at initialisation)."""
+        return streams.mean(dim=-2)
 
 
 def init_weights(module: nn.Module, std: float) -> None:
@@ -361,6 +450,13 @@ class DebertaModel(nn.Module):
         self.embeddings = DebertaEmbeddings(cfg, has_word_embeddings)
         self.encoder = DebertaEncoder(cfg)
         self.apply(lambda m: init_weights(m, cfg.initializer_range))
+        if cfg.residual in HYPER_CONNECTIONS and cfg.hyper_connections.scale_output_init:
+            # HC paper, Sec. 4: the init std of the output modules multiplied by sqrt(n), in all layers
+            factor = math.sqrt(cfg.hyper_connections.rate)
+            with torch.no_grad():
+                for layer in self.encoder.layer:
+                    for weight in layer.output_projections():
+                        weight.mul_(factor)
 
     def forward(self, input_ids, attention_mask=None, word_embeddings_weight=None, skip_last_layer=False,
                 output_hidden_states=False) -> EncoderOutput:

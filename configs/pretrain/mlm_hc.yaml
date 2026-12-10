@@ -1,0 +1,19 @@
+# =============================================================================
+# MLM avec Hyper-Connections (Zhu et al., ICLR 2025) : n flux résiduels au lieu d'un
+#   bash slurm/jz_chain.sh 8 slurm/jz_pretrain.slurm configs/pretrain/mlm_hc.yaml
+# Un pas est plus lent et prend plus de mémoire que mlm.yaml (n copies du flux résiduel en
+# float32) : prévoyez plus de jobs, les jobs en trop s'arrêtent dès que le run est fini.
+# À comparer à mlm_prenorm.yaml (la même architecture avec un seul flux).
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-hc
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-hc
+
+model:
+  residual: hc
+  hyper_connections:
+    rate: 4                      # n, le nombre de flux (4 dans les articles HC et mHC)
+    dynamic: true                # DHC : connexions calculées pour chaque token (false : SHC, statiques)
+    gate_init: 0.01              # s_alpha et s_beta initiaux
+    scale_output_init: true      # écart-type initial des projections de sortie x sqrt(n) (article, section 4)
