@@ -21,7 +21,7 @@ les hyper-connexions `hc` ([Hyper-Connections](https://arxiv.org/abs/2409.19606)
 ## Sommaire
 
 1. [Installation](#installation)
-2. [Pipeline](#pipeline) : tokenizer → prétraitement → pré-entraînement → export
+2. [Pipeline](#pipeline) : dédoublonnage → tokenizer → prétraitement → pré-entraînement → export
 3. [Configuration YAML](#configuration-yaml)
 4. [Multi-GPU sur Jean Zay](#multi-gpu-sur-jean-zay)
 5. [Détails d'implémentation](#détails-dimplémentation)
@@ -32,17 +32,17 @@ les hyper-connexions `hc` ([Hyper-Connections](https://arxiv.org/abs/2409.19606)
 drbert/
   config.py                 schémas des configs (dataclasses), héritage YAML, surcharges
   tokenization/             entraînement du tokenizer (HF tokenizers), infos de vocabulaire
-  data/                     lecture du corpus, prétraitement binaire, dataset packé, masquage
+  data/                     lecture du corpus, dédoublonnage, prétraitement binaire, dataset packé, masquage
   model/deberta.py          encodeur DeBERTa-v2/v3 (identique à transformers.DebertaV2Model)
   model/moe.py              couche Mixture-of-Experts
   model/hyper_connections.py  hyper-connexions HC et mHC
   model/heads.py            têtes MLM (+EMD), RTD, BWR
   objectives/               MLM, RTD / RTD+BWR
   training/                 boucle DDP, optimiseur/schedulers, checkpoints, logs
-  train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py  env_check.py   (points d'entrée)
-configs/  tokenizer/ preprocess/ pretrain/ debug/
-slurm/    scripts Jean Zay (tokenizer, prétraitement, pré-entraînement, chaînage, smoke test)
-tests/    92 tests (équivalence avec transformers, MoE, hyper-connexions, données, runs complets, DDP, signaux)
+  dedup.py  train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py  env_check.py   (points d'entrée)
+configs/  dedup/ tokenizer/ preprocess/ pretrain/ debug/
+slurm/    scripts Jean Zay (dédoublonnage, tokenizer, prétraitement, pré-entraînement, chaînage, smoke test)
+tests/    104 tests (équivalence avec transformers, MoE, hyper-connexions, dédoublonnage, données, runs complets, DDP, signaux)
 ```
 
 ## Installation
@@ -86,6 +86,72 @@ sbatch slurm/jz_smoke_test.slurm      # Jean Zay, QoS dev, 1 H100
 ```
 
 ## Pipeline
+
+### Étape 0 — Dédoublonnage du corpus
+
+Cette étape est optionnelle, à faire avant le tokenizer. Elle retire du corpus brut les doublons
+exacts et les quasi-doublons : notices, gabarits de comptes rendus, articles repris d'une source à
+l'autre. Selon [Lee et al. 2022](https://arxiv.org/abs/2107.06499), un modèle entraîné sur un corpus
+dédoublonné recopie dix fois moins souvent son corpus, et atteint la même précision ou mieux en
+moins de pas.
+
+```bash
+# éditer corpus.files et output_dir, puis :
+sbatch slurm/jz_dedup.slurm configs/dedup/corpus.yaml
+# ou en local : python -m drbert.dedup --config configs/dedup/corpus.yaml num_workers=8
+```
+
+Le corpus dédoublonné est écrit dans `output_dir`, avec les mêmes chemins relatifs, formats et
+compression. Indiquez-le ensuite dans `corpus.files` du tokenizer et du prétraitement, par exemple
+`$SCRATCH/drbertv2/corpus_dedup/**/*.txt`.
+
+Ce qui compte comme doublon :
+- **le document** est ce que lisent le tokenizer et le prétraitement : une ligne en
+  `txt_mode: line`, un paragraphe, un fichier, ou un enregistrement jsonl ou parquet. Si vos
+  fichiers ont une phrase par ligne, le dédoublonnage se fait donc phrase par phrase ;
+- **un doublon exact** a le même texte, aux espaces près ;
+- **un quasi-doublon** est trouvé par MinHash sur les 5-grammes de mots, comme chez Lee et al. Les
+  mots sont comparés en minuscules et sans ponctuation, et les nombres isolés deviennent `0`
+  (`normalize_numbers`). Deux notices qui ne diffèrent que par le lot et la posologie se rejoignent
+  donc, mais pas `BRCA1` et `BRCA2`.
+
+Dans chaque groupe, le premier document est gardé, dans l'ordre de `corpus.files` (alphabétique
+pour un même motif) : listez en premier la source dont vous préférez garder la version. Les
+fichiers sans doublon sont recopiés tels quels. Dans les autres, les champs jsonl et les colonnes
+parquet sont conservés, mais les lignes vides et les enregistrements sans texte disparaissent.
+
+Le seuil n'est pas net. Comme [FineWeb](https://arxiv.org/abs/2406.17557), l'outil ne vérifie pas les
+paires trouvées, alors que Lee et al. vérifient que leur similarité exacte dépasse 0.8. Avec les
+réglages par défaut (`num_perm: 256`, `threshold: 0.7`, soit 25 bandes de 10 hachages), une paire de
+similarité de Jaccard s est trouvée avec la probabilité suivante :
+
+| s | 0.5 | 0.6 | 0.7 | 0.8 | 0.9 |
+|---|---|---|---|---|---|
+| probabilité | 0.02 | 0.14 | 0.51 | 0.94 | 1.00 |
+
+C'est proche du réglage de FineWeb (14 bandes de 8, pour viser 0.75). Sur des 5-grammes, la
+similarité baisse vite : changer 2 mots sur 200 donne 0.90, mais 2 mots sur 60 donne déjà 0.70. Les
+groupes sont transitifs : si A ressemble à B et B à C, A, B et C forment un seul groupe.
+
+Le rapport va dans `report_dir` (par défaut `<output_dir>_report`) :
+- `report.json` : documents et caractères retirés (exacts, quasi), par source (premier
+  sous-dossier) et par fichier, avec la courbe de détection ;
+- `examples.md` : les doublons exacts les plus copiés, les plus gros groupes de quasi-doublons et
+  des groupes tirés au hasard. Relisez-le pour vérifier que ce qui est retiré est bien du doublon.
+
+Le coût :
+- **calcul :** environ 3 Mo de texte par seconde et par processus (mesuré sur un Mac), soit de
+  l'ordre de 100 Mo/s sur un nœud de 40 cœurs, puis une relecture du corpus pour l'écrire. Les
+  processus se répartissent les fichiers : un corpus en un seul gros fichier n'utilise qu'un cœur,
+  découpez-le ;
+- **disque :** la taille du corpus pour la sortie, plus 200 octets par document pendant le calcul
+  (`report_dir/minhash_tmp`, supprimé à la fin) ;
+- **mémoire :** environ 110 octets par document au pic (mesuré), soit 55 Go pour 500 millions de
+  documents.
+
+Comme le dédoublonnage porte sur tout le corpus avant le prétraitement, la validation
+(`valid_every`) ne contient plus de copie exacte d'un document d'entraînement, ni la plupart des
+quasi-copies.
 
 ### Étape 1 — Tokenizer
 
@@ -371,7 +437,7 @@ Les hyper-connexions sont dans `drbert/model/hyper_connections.py`.
 ## Tests
 
 ```bash
-python -m pytest tests -q        # 92 tests, ~1 min sur CPU
+python -m pytest tests -q        # 104 tests, ~1 min sur CPU
 ```
 
 Couverture :
@@ -380,6 +446,9 @@ Couverture :
 - hyper-connexions : égalité avec le pre-norm à l'initialisation, Sinkhorn, gradients de tous
   les poids, séparation des flux, checkpointing, bf16, weight decay ;
 - tokenizer, prétraitement, permutation, sampler distribué, masquage, fenêtres BWR ;
+- dédoublonnage : estimation de la similarité par MinHash, union-find comparé à une référence,
+  doublons exacts, quasi-doublons et gabarits, formats txt (ligne, paragraphe, fichier), gz,
+  jsonl et parquet, résultat identique avec 1 et 2 processus ;
 - runs complets MLM / RTD (gdes, es, none) / RTD+BWR avec générateur gelé / MoE / MLM pre-norm,
   HC et mHC ;
 - reprise, export HF, DDP à 2 processus, arrêt par `SIGUSR1`.
@@ -403,6 +472,9 @@ Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premi
   exporté vise aussi transformers 5, sans y avoir été exécuté pour pre-norm, HC et mHC.
 - **HC et mHC** : les deux articles les évaluent sur des modèles génératifs (OLMo pour HC, un MoE
   de 27B pour mHC), pas sur un encodeur MLM. Leur gain ici est à mesurer sur DrBenchmark.
+- **Dédoublonnage** : les paires de quasi-doublons ne sont pas vérifiées (seuil probabiliste,
+  voir l'étape 0), et chaque fichier est traité par un seul processus. La sortie `.zst` n'a pas
+  été testée (zstandard absent de l'environnement de test).
 - **Pistes de performance** :
   - FlexAttention pour calculer le biais DeBERTa sans matrice L×L ;
   - experts MoE en grouped-GEMM ;

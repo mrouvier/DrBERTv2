@@ -1,0 +1,35 @@
+# =============================================================================
+# Dédoublonnage du corpus brut, à faire avant le tokenizer et le prétraitement
+#
+#   python -m drbert.dedup --config configs/dedup/corpus.yaml
+#   sbatch slurm/jz_dedup.slurm configs/dedup/corpus.yaml
+#
+# Sorties :
+#   output_dir             le corpus sans ses doublons : mêmes chemins relatifs, formats et compression
+#                          (pointez ensuite corpus.files du tokenizer et du prétraitement dessus)
+#   <output_dir>_report    report.json (chiffres par fichier et par source) et examples.md (doublons
+#                          retirés, à relire pour vérifier le réglage)
+# Dans chaque groupe de doublons, le premier document est gardé, dans l'ordre de corpus.files puis
+# alphabétique : mettez en premier la source dont vous préférez garder la version.
+# =============================================================================
+
+corpus:                          # comme dans configs/preprocess/corpus.yaml
+  files:
+    - $SCRATCH/drbertv2/corpus/**/*.txt
+  format: auto
+  txt_mode: line                 # un document = ce que lisent le tokenizer et le prétraitement
+  text_field: text
+
+output_dir: $SCRATCH/drbertv2/corpus_dedup   # doit être vide ou absent, hors du dossier du corpus
+
+exact: true                      # doublons exacts (même texte aux espaces près)
+near: true                       # quasi-doublons (MinHash)
+ngram: 5                         # mots par n-gramme (Lee et al. 2022 : 5)
+num_perm: 256                    # fonctions de hachage MinHash
+# Similarité de Jaccard visée. Sans vérification des paires, le seuil est progressif : avec 0.7, une
+# paire est trouvée avec une probabilité de 0.94 à 0.8, de 0.51 à 0.7 et de 0.14 à 0.6 (la courbe
+# complète est affichée au lancement).
+threshold: 0.7
+normalize_numbers: true          # nombres -> 0 (pas BRCA1 ni H1N1) : les gabarits qui ne diffèrent que par les valeurs se rejoignent
+num_workers: 0                   # 0 = tous les CPU du job
+num_examples: 20                 # groupes de doublons montrés dans examples.md
