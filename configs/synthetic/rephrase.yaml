@@ -1,0 +1,72 @@
+# =============================================================================
+# Reformulation d'une partie du corpus par un LLM, à la manière de WRAP (Maini et al. 2024)
+#
+#   sbatch --array=0-15 slurm/jz_synthesize.slurm configs/synthetic/rephrase.yaml 16   # 16 GPU, 1 par shard
+#   python -m drbert.synthesize --config configs/synthetic/rephrase.yaml                # un seul processus
+#
+# Chaque document tiré (fraction) reçoit l'un des styles ci-dessous, tiré lui aussi par un hachage de
+# son texte. Il est découpé en morceaux d'au plus chunk_tokens tokens du LLM, aux fins de phrases, et
+# chaque morceau est reformulé à part. Les morceaux qui passent les contrôles sont recollés en un document.
+#
+# Sorties dans output_dir :
+#   part-<shard>-<lot>.jsonl.gz   un document par ligne, champ text : à prétraiter comme le corpus
+#   examples-<shard>.md           morceaux reformulés, gardés et rejetés : à relire après le premier lot
+#   report-<shard>.json           chiffres du shard (morceaux gardés, raisons des rejets, tokens générés)
+# Un job qui s'arrête (limite de 20 h) reprend au lot suivant : relancez simplement le même array.
+# =============================================================================
+
+corpus:                          # le corpus dédoublonné (configs/dedup/corpus.yaml)
+  files:
+    - $SCRATCH/drbertv2/corpus_dedup/**/*.txt
+  format: auto
+  txt_mode: line
+  text_field: text
+
+output_dir: $SCRATCH/drbertv2/synthetic/rephrase
+
+fraction: 0.1                    # part des documents reformulés
+min_words: 30                    # documents plus courts : pas reformulés
+chunk_tokens: 300                # WRAP : morceaux d'au plus 300 tokens
+check_french: true               # rejette les sorties qui ne ressemblent pas à du français
+docs_per_file: 1000              # documents par fichier de sortie (unité de reprise)
+num_examples: 20
+seed: 0
+
+# Un style par document, tiré au hasard. Pour avoir chaque document dans les deux styles, lancez deux
+# runs d'un seul style chacun, dans deux output_dir.
+# length_ratio : longueur de la sortie / longueur du morceau, en caractères (hors bornes : rejetée).
+# required : expressions régulières que la sortie doit contenir.
+styles:
+  wikipedia:
+    prompt: >-
+      Reformule le texte suivant dans un français clair et soigné, comme dans un article
+      d'encyclopédie. Garde toutes les informations, les chiffres et les termes médicaux, sans
+      rien ajouter. Réponds uniquement par le texte reformulé.
+    length_ratio: [0.5, 2.0]
+  qa:
+    prompt: >-
+      Transforme le texte suivant en une suite de questions et de réponses. Commence chaque
+      question par « Question : » et chaque réponse par « Réponse : », chacune sur sa propre
+      ligne. Les réponses reprennent fidèlement les informations du texte, sans rien ajouter.
+      Réponds uniquement par les questions et les réponses.
+    length_ratio: [0.5, 3.0]
+    required: ["(?im)^\\W*question\\s*:", "(?im)^\\W*réponse\\s*:"]
+
+system_prompt: null
+
+llm:
+  backend: vllm                  # vllm (GPU) | transformers (lent : petits tests)
+  # Dossier local d'un modèle instruct avec template de chat Hugging Face, téléchargé à l'avance
+  # (pas d'internet sur les nœuds de calcul). Vérifiez que sa licence autorise l'usage de ses sorties
+  # pour entraîner un modèle (Apache 2.0 par exemple).
+  model: $WORK/models/Qwen3-30B-A3B-Instruct-2507
+  dtype: bfloat16
+  tensor_parallel_size: 1        # GPU par modèle (avec --gres=gpu:N dans sbatch)
+  gpu_memory_utilization: 0.9
+  max_model_len: 4096            # prompt + sortie, en tokens
+  temperature: 0.7              # échantillonnage conseillé pour Qwen3 sans raisonnement
+  top_p: 0.8
+  top_k: 20
+  max_new_tokens: 1024           # sortie plus longue : tronquée, donc rejetée
+  chat_template_kwargs: {enable_thinking: false}   # modèles Qwen3 hybrides : pas de raisonnement
+  seed: 0

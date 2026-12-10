@@ -26,6 +26,7 @@ from .model.deberta import DebertaModel
 from .model.heads import MaskedLMModel
 from .tokenization.vocab import VocabInfo, load_tokenizer, make_portable
 from .training.checkpoint import load_state, resolve_checkpoint_dir
+from .training.lawa import averaged_run_weights
 from .utils import get_logger
 
 log = get_logger()
@@ -83,15 +84,18 @@ def _strip(state: dict, prefix: str) -> dict:
     return {k[len(prefix):]: v for k, v in state.items() if k.startswith(prefix)}
 
 
-def extract_part(checkpoint, part: str = "auto"):
-    """Return (model config, part, backbone state dict, MLM head state dict or None, objective info, run config)."""
+def extract_part(checkpoint, part: str = "auto", average: Optional[str] = None, average_last: int = 0):
+    """Return (model config, part, backbone state dict, MLM head state dict or None, objective info, run config).
+
+    ``average``: the weights are the average of the LAWA snapshots ("lawa") or of the checkpoints
+    ("checkpoints") of the run up to this checkpoint, the ``average_last`` latest ones (0: all)."""
     ckpt = resolve_checkpoint_dir(checkpoint)
     if ckpt is None:
         raise FileNotFoundError(f"No checkpoint found at {checkpoint}")
     cfg = load_config(PretrainConfig, ckpt / "config.yaml")
     with open(ckpt / "objective_info.json", encoding="utf-8") as f:
         info = json.load(f)
-    state = load_state(ckpt / "model.pt")
+    state = load_state(ckpt / "model.pt") if average is None else averaged_run_weights(ckpt, average, average_last)
     objective = info["objective"]
     if part == "auto":
         part = "model" if objective == "mlm" else "discriminator"
@@ -213,8 +217,9 @@ def _max_difference(a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor) -> flo
     return (a - b)[mask.bool()].abs().max().item()
 
 
-def export_to_hf(checkpoint, output_dir, part: str = "auto", tokenizer: Optional[str] = None, verify: bool = True) -> Path:
-    model_cfg, part, backbone_state, head_state, info, run_cfg = extract_part(checkpoint, part)
+def export_to_hf(checkpoint, output_dir, part: str = "auto", tokenizer: Optional[str] = None, verify: bool = True,
+                 average: Optional[str] = None, average_last: int = 0) -> Path:
+    model_cfg, part, backbone_state, head_state, info, run_cfg = extract_part(checkpoint, part, average, average_last)
     tokenizer_path = tokenizer or run_cfg.tokenizer
     vocab = VocabInfo.from_pretrained(tokenizer_path)
     custom_code = needs_custom_code(model_cfg)
@@ -274,9 +279,9 @@ def export_to_hf(checkpoint, output_dir, part: str = "auto", tokenizer: Optional
     return output_dir
 
 
-def load_native_model(checkpoint, part: str = "auto"):
+def load_native_model(checkpoint, part: str = "auto", average: Optional[str] = None, average_last: int = 0):
     """Rebuild a backbone (dense or MoE) from a native checkpoint, e.g. for fine-tuning experiments."""
-    model_cfg, part, backbone_state, head_state, info, _ = extract_part(checkpoint, part)
+    model_cfg, part, backbone_state, head_state, info, _ = extract_part(checkpoint, part, average, average_last)
     if head_state is not None:
         emd = info.get("enhanced_mask_decoder") if part == "model" else info.get("generator_emd")
         model = MaskedLMModel(model_cfg, bool(emd))

@@ -22,6 +22,7 @@ from ..tokenization.vocab import VocabInfo
 from ..utils import get_logger, human_count
 from .checkpoint import CheckpointManager, load_state, resolve_checkpoint_dir
 from .distributed import DistEnv, all_reduce_mean, any_rank_true, barrier, cleanup, init_distributed
+from .lawa import LawaSnapshots, averaged_weights
 from .logger import MetricLogger, format_metrics
 from .optim import build_optimizer, build_scheduler
 
@@ -183,6 +184,15 @@ def pretrain(cfg: PretrainConfig) -> None:
         cleanup(env)
         return
 
+    lawa, lawa_every = None, 0
+    if tcfg.lawa.enabled:
+        lawa = LawaSnapshots(output_dir, tcfg.lawa.k, env.is_main)
+        lawa_every = tcfg.lawa.every or tcfg.save_every
+        lawa.discard_after(step)
+        barrier(env)
+        log.info("LAWA: weights saved every %d steps to %s, average of the last %d%s", lawa_every,
+                 output_dir / "lawa", tcfg.lawa.k, " evaluated at each evaluation" if tcfg.lawa.eval else "")
+
     if tcfg.compile:
         for backbone in model.backbones():
             backbone.compile()
@@ -272,10 +282,22 @@ def pretrain(cfg: PretrainConfig) -> None:
             metric_logger.log(step, metrics, "train")
             running, running_steps, t_last = {}, 0, time.time()
 
+        if lawa is not None and (step % lawa_every == 0 or step == tcfg.max_steps):
+            lawa.save(step, model)
+            barrier(env)
+
         if valid_set is not None and tcfg.eval_every > 0 and (step % tcfg.eval_every == 0 or step == tcfg.max_steps):
             t_eval = time.time()
             metrics = evaluate(model, valid_set, cfg, env, step)
             log.info("eval step %d | %s (%.1fs)", step, format_metrics(metrics), time.time() - t_eval)
+            snapshots = lawa.paths() if lawa is not None and tcfg.lawa.eval else []
+            if any_rank_true(len(snapshots) >= 2, env):  # one snapshot: the average is the current weights
+                t_lawa = time.time()
+                with averaged_weights(model, snapshots, env):
+                    averaged = evaluate(model, valid_set, cfg, env, step)  # same masks as the raw weights
+                log.info("eval step %d, LAWA of %d snapshots | %s (%.1fs)", step, len(snapshots),
+                         format_metrics(averaged), time.time() - t_lawa)
+                metrics.update({f"lawa_{key}": value for key, value in averaged.items()})
             metric_logger.log(step, metrics, "valid")
             t_last += time.time() - t_eval
 

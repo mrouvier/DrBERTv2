@@ -1,4 +1,4 @@
-"""Optimizer and learning-rate schedules."""
+"""Optimizer (AdamW or Muon) and learning-rate schedules."""
 from __future__ import annotations
 
 import math
@@ -8,11 +8,24 @@ import torch
 import torch.nn as nn
 
 from ..config import OptimizerConfig, SchedulerConfig
+from ..utils import get_logger, human_count
+from .muon import Muon
+
+log = get_logger()
+
+
+def uses_muon(name: str, param: torch.Tensor, cfg: OptimizerConfig) -> bool:
+    """With optimizer.name=muon: the weight matrices (2-D, 3-D for MoE experts), except biases and the
+    parameters named in optimizer.muon.adamw_params (embeddings, routers, hyper-connections, classifier)."""
+    if cfg.name != "muon" or param.ndim < 2 or name.endswith("bias"):
+        return False
+    return not any(pattern in name for pattern in cfg.muon.adamw_params)
 
 
 def build_optimizer(model: nn.Module, cfg: OptimizerConfig, device_type: str) -> torch.optim.Optimizer:
-    """AdamW without weight decay on biases / LayerNorm / 1-D parameters, nor on the static part of the
-    hyper-connections (HC paper, Sec. 4: their dynamic part has weight decay).
+    """AdamW, or Muon for the weight matrices and AdamW for the rest (optimizer.name=muon). No weight decay
+    on biases / LayerNorm / 1-D parameters, nor on the static part of the hyper-connections (HC paper,
+    Sec. 4: their dynamic part has weight decay).
 
     ``lr_multipliers`` maps substrings of parameter names to lr multipliers, e.g.
     ``{rel_embeddings: 3.0, rtd_head: 3.0}`` (ModernELECTRA long-context phase).
@@ -27,12 +40,22 @@ def build_optimizer(model: nn.Module, cfg: OptimizerConfig, device_type: str) ->
         for pattern, value in cfg.lr_multipliers.items():
             if pattern in name:
                 multiplier = float(value)
-        key = (not no_decay, multiplier)
+        key = (not no_decay, multiplier, uses_muon(name, param, cfg))
         groups.setdefault(key, []).append(param)
     param_groups = [
         {"params": params, "weight_decay": cfg.weight_decay if decay else 0.0, "lr": cfg.lr * mult, "lr_multiplier": mult}
-        for (decay, mult), params in groups.items()
+        for (decay, mult, _), params in groups.items()
     ]
+    if cfg.name == "muon":
+        for group, (_, _, muon) in zip(param_groups, groups):
+            group["use_muon"] = muon
+        matrices = [p for group in param_groups if group["use_muon"] for p in group["params"]]
+        others = [p for group in param_groups if not group["use_muon"] for p in group["params"]]
+        log.info("Muon: %d matrices, %s parameters | AdamW: %d tensors, %s parameters", len(matrices),
+                 human_count(sum(p.numel() for p in matrices)), len(others), human_count(sum(p.numel() for p in others)))
+        m = cfg.muon
+        return Muon(param_groups, lr=cfg.lr, momentum=m.momentum, nesterov=m.nesterov, ns_steps=m.ns_steps,
+                    update_scale=m.update_scale, betas=(cfg.betas[0], cfg.betas[1]), eps=cfg.eps)
     kwargs = dict(lr=cfg.lr, betas=(cfg.betas[0], cfg.betas[1]), eps=cfg.eps)
     if cfg.fused and device_type == "cuda":
         kwargs["fused"] = True

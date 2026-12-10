@@ -55,7 +55,7 @@ model:
 # papier CamemBERT 2.0 (lr 7e-4, betas 0.878/0.974, décroissance polynomiale de puissance 0.5
 # jusqu'à 1e-5). Lus via un résumé du papier : à vérifier dans le PDF.
 optimizer:
-  name: adamw
+  name: adamw                        # adamw | muon (cf. mlm_muon.yaml)
   lr: 7.0e-4
   betas: [0.878, 0.974]
   eps: 1.0e-6
@@ -86,6 +86,11 @@ training:
   keep_last: 3
   resume: auto                       # auto (dernier checkpoint de output_dir) | none | <chemin>
   init_from: null                    # poids seuls (ex. étape 2 initialisée depuis l'étape 1)
+  lawa:                              # LAWA (Kaddour 2022) : moyenne des derniers poids, évaluée et exportable
+    enabled: false                   # l'entraînement continue avec les poids bruts
+    k: 6                             # instantanés moyennés (article : 6 ; au-delà de 16, moins bien)
+    every: 1000                      # pas entre deux instantanés (0 = save_every), à régler
+    eval: true                       # métriques lawa_* à chaque évaluation, à côté des poids bruts
 
 logging:
   tensorboard: true

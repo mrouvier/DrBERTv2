@@ -1,0 +1,54 @@
+# =============================================================================
+# Traduction en français de résumés PubMed anglais, pour grossir la partie scientifique du corpus
+#
+# 1. Résumés anglais des fichiers baseline de PubMed (une fois) :
+#      python -m drbert.pubmed --input "$SCRATCH/drbertv2/pubmed/baseline/*.xml.gz" \
+#          --output $SCRATCH/drbertv2/pubmed/abstracts_en --min-year 2000
+#    Les citations qui ont déjà un résumé français sont écartées : --language fre les extrait telles quelles.
+# 2. Traduction (16 GPU, 1 par shard ; relancez le même array pour reprendre) :
+#      sbatch --array=0-15 slurm/jz_synthesize.slurm configs/synthetic/translate_pubmed.yaml 16
+#
+# Sorties : part-<shard>-<lot>.jsonl.gz (champ text, id = PMID), examples-<shard>.md, report-<shard>.json.
+# =============================================================================
+
+corpus:
+  files:
+    - $SCRATCH/drbertv2/pubmed/abstracts_en/*.jsonl.gz
+  format: jsonl
+  text_field: text
+
+id_field: pmid
+output_dir: $SCRATCH/drbertv2/synthetic/pubmed_fr
+
+fraction: 0.05                   # part des résumés traduits (relancez avec plus dans un autre output_dir)
+min_words: 50
+chunk_tokens: 768                # la plupart des résumés tiennent en un seul morceau
+check_french: true
+docs_per_file: 2000
+num_examples: 20
+seed: 0
+
+styles:
+  translate:
+    prompt: >-
+      Traduis en français le texte biomédical suivant, tiré d'un article scientifique. Garde
+      exactement le sens, les chiffres, les unités et les noms de gènes, de protéines et de
+      médicaments. Emploie la terminologie médicale française et garde la structure (titre,
+      intitulés de sections). Réponds uniquement par la traduction.
+    length_ratio: [0.8, 2.0]     # le français est un peu plus long que l'anglais
+
+system_prompt: null
+
+llm:
+  backend: vllm
+  model: $WORK/models/Qwen3-30B-A3B-Instruct-2507
+  dtype: bfloat16
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.9
+  max_model_len: 4096
+  temperature: 0.0               # traduction : décodage glouton
+  top_p: 1.0
+  top_k: 0
+  max_new_tokens: 1536
+  chat_template_kwargs: {enable_thinking: false}
+  seed: 0
