@@ -11,7 +11,8 @@ from ..config import OptimizerConfig, SchedulerConfig
 
 
 def build_optimizer(model: nn.Module, cfg: OptimizerConfig, device_type: str) -> torch.optim.Optimizer:
-    """AdamW without weight decay on biases / LayerNorm / 1-D parameters.
+    """AdamW without weight decay on biases / LayerNorm / 1-D parameters, nor on the static part of the
+    hyper-connections (HC paper, Sec. 4: their dynamic part has weight decay).
 
     ``lr_multipliers`` maps substrings of parameter names to lr multipliers, e.g.
     ``{rel_embeddings: 3.0, rtd_head: 3.0}`` (ModernELECTRA long-context phase).
@@ -20,7 +21,8 @@ def build_optimizer(model: nn.Module, cfg: OptimizerConfig, device_type: str) ->
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        no_decay = param.ndim < 2 or name.endswith("bias")  # biases, LayerNorm weights, MoE expert biases
+        # biases, LayerNorm weights, MoE expert biases, mHC biases, static [A_m | A_r] of HC
+        no_decay = param.ndim < 2 or name.endswith("bias") or name.endswith("static_alpha")
         multiplier = 1.0
         for pattern, value in cfg.lr_multipliers.items():
             if pattern in name:

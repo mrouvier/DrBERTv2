@@ -1,0 +1,21 @@
+# =============================================================================
+# MLM avec mHC, Manifold-Constrained Hyper-Connections (DeepSeek, arXiv 2512.24880) : n flux
+# résiduels mélangés par une matrice doublement stochastique (Sinkhorn-Knopp)
+#   bash slurm/jz_chain.sh 8 slurm/jz_pretrain.slurm configs/pretrain/mlm_mhc.yaml
+# Un pas est plus lent et prend plus de mémoire que mlm.yaml (n copies du flux résiduel en
+# float32) : prévoyez plus de jobs, les jobs en trop s'arrêtent dès que le run est fini.
+# À comparer à mlm_prenorm.yaml et mlm_hc.yaml.
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-mhc
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-mhc
+
+model:
+  residual: mhc
+  hyper_connections:
+    rate: 4                      # n, le nombre de flux
+    dynamic: true                # coefficients calculés pour chaque token (false : statiques)
+    gate_init: 0.01              # alpha_pre, alpha_post, alpha_res initiaux
+    sinkhorn_iterations: 20      # t_max de l'article
+    scale_output_init: true      # repris de HC (l'article mHC ne précise pas l'initialisation)

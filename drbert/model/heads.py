@@ -40,6 +40,8 @@ class MaskedLMModel(nn.Module):
 
     def __init__(self, cfg: ModelConfig, enhanced_mask_decoder: bool = False):
         super().__init__()
+        if enhanced_mask_decoder and cfg.residual != "post_norm":
+            raise ValueError(f"The Enhanced Mask Decoder needs model.residual: post_norm (got {cfg.residual})")
         self.config = cfg
         self.backbone = DebertaModel(cfg)
         self.mlm_head = MLMHead(cfg)

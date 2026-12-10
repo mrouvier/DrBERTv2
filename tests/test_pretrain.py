@@ -173,6 +173,39 @@ def test_moe_objectives(workdir, tokenizer_dir, data_prefix, objective_type, imp
     assert layer.attention.self.query_proj.weight.grad is not None and model.classifier.weight.grad is not None
 
 
+@pytest.mark.parametrize("residual", ["pre_norm", "hc", "mhc"])
+def test_mlm_pre_norm_and_hyper_connections(workdir, tokenizer_dir, data_prefix, residual):
+    objective = {"type": "mlm", "masking": {"mask_prob": 0.3}}
+    model = tiny_model(residual=residual, hyper_connections={"rate": 4})
+    run = _run(pretrain_config(workdir / "runs" / f"mlm-{residual}", tokenizer_dir, data_prefix, objective, model,
+                               max_steps=40, eval_every=20, save_every=40))
+    train, valid = _train_logs(run)
+    assert train[-1]["mlm_loss"] < train[0]["mlm_loss"] - 0.5 and "mlm_acc" in valid[-1]
+    from drbert.export import MOE_CODE_FILES, export_to_hf
+
+    # Exported with the code of its classes; the export compares the outputs, also once reloaded from the directory
+    out = export_to_hf(run, workdir / "hf" / f"mlm-{residual}")
+    assert all((out / name).is_file() for name in MOE_CODE_FILES)
+    config = json.loads((out / "config.json").read_text())
+    assert config["residual"] == residual and config["hyper_connections"]["rate"] == 4 and config["moe"]["layers"] == []
+
+    from transformers import AutoModelForMaskedLM, AutoModelForTokenClassification, AutoTokenizer
+
+    enc = AutoTokenizer.from_pretrained(out)(["Le patient présente une [MASK] artérielle.", "Bilan normal."],
+                                             padding=True, return_tensors="pt")
+    mlm = AutoModelForMaskedLM.from_pretrained(out, trust_remote_code=True).eval()
+    with torch.no_grad():
+        assert mlm(**enc).logits.shape[-1] == mlm.config.vocab_size
+    # As DrBenchmark fine-tunes it: only the head of the task is new, and every weight learns
+    model, loading = AutoModelForTokenClassification.from_pretrained(out, trust_remote_code=True, num_labels=3,
+                                                                     output_loading_info=True)
+    assert sorted(loading["missing_keys"]) == ["classifier.bias", "classifier.weight"]
+    assert {key.split(".")[0] for key in loading["unexpected_keys"]} <= {"mlm_head"}
+    model.train()
+    model(**enc, labels=torch.zeros_like(enc["input_ids"])).loss.backward()
+    assert [name for name, p in model.named_parameters() if p.grad is None] == []
+
+
 def test_ddp_two_processes(workdir, tokenizer_dir, data_prefix):
     """torchrun with 2 CPU processes (gloo): RTD+BWR with MoE, parameters must stay synchronised."""
     objective = {"type": "rtd_bwr", "generator": {"model": {"num_hidden_layers": 1}}}

@@ -13,6 +13,11 @@ Toolkit PyTorch pour pré-entraîner des encodeurs de type BERT avec l'architect
 L'option **Mixture-of-Experts** (`model.moe.enabled: true`) est orthogonale : elle se combine
 avec n'importe quel objectif (`moe_mlm.yaml`, `moe_rtd.yaml`, `moe_rtd_bwr.yaml`).
 
+L'option **`model.residual`** l'est aussi : `post_norm` (CamemBERTaV2, par défaut), `pre_norm`, ou
+les hyper-connexions `hc` ([Hyper-Connections](https://arxiv.org/abs/2409.19606)) et `mhc`
+([mHC](https://arxiv.org/abs/2512.24880)), avec plusieurs flux résiduels (`mlm_prenorm.yaml`,
+`mlm_hc.yaml`, `mlm_mhc.yaml`).
+
 ## Sommaire
 
 1. [Installation](#installation)
@@ -30,13 +35,14 @@ drbert/
   data/                     lecture du corpus, prétraitement binaire, dataset packé, masquage
   model/deberta.py          encodeur DeBERTa-v2/v3 (identique à transformers.DebertaV2Model)
   model/moe.py              couche Mixture-of-Experts
+  model/hyper_connections.py  hyper-connexions HC et mHC
   model/heads.py            têtes MLM (+EMD), RTD, BWR
   objectives/               MLM, RTD / RTD+BWR
   training/                 boucle DDP, optimiseur/schedulers, checkpoints, logs
   train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py  env_check.py   (points d'entrée)
 configs/  tokenizer/ preprocess/ pretrain/ debug/
 slurm/    scripts Jean Zay (tokenizer, prétraitement, pré-entraînement, chaînage, smoke test)
-tests/    70 tests (équivalence avec transformers, MoE, données, runs complets, DDP, signaux)
+tests/    92 tests (équivalence avec transformers, MoE, hyper-connexions, données, runs complets, DDP, signaux)
 ```
 
 ## Installation
@@ -136,6 +142,10 @@ sbatch slurm/jz_pretrain.slurm configs/pretrain/rtd_bwr.yaml         #          
 
 sbatch slurm/jz_pretrain.slurm configs/pretrain/moe_rtd.yaml         # MoE (+ moe_mlm, moe_rtd_bwr)
 sbatch slurm/jz_pretrain.slurm configs/pretrain/rtd_stage2_1024.yaml # étape 2 « contexte 1024 » de CamemBERTaV2
+
+sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_prenorm.yaml     # MLM en pre-norm (référence des deux suivants)
+sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_hc.yaml          # MLM avec Hyper-Connections
+sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_mhc.yaml         # MLM avec mHC
 ```
 
 N'importe quelle valeur se surcharge en fin de ligne :
@@ -160,9 +170,11 @@ sorties avec `transformers` et vérifie l'écart (~1e-6) :
 - pour le RTD, les embeddings GDES `E_G + E_Δ` sont fusionnés ;
 - `--part generator` exporte le générateur.
 
-**Modèles MoE.** `transformers` n'a pas de DeBERTa à experts. Un modèle MoE est donc exporté avec
-le code de ses classes (`trust_remote_code`) : `configuration_drbert_moe.py`,
-`modeling_drbert_moe.py`, plus `deberta.py` et `moe.py`, copiés du toolkit. Il se charge avec
+**Modèles MoE, pre-norm ou à hyper-connexions.** `transformers` n'a pas de DeBERTa à experts, en
+pre-norm ou à hyper-connexions. Un tel modèle est donc exporté avec le code de ses classes
+(`trust_remote_code`) : `configuration_drbert_moe.py`, `modeling_drbert_moe.py`, plus
+`deberta.py`, `moe.py` et `hyper_connections.py`, copiés du toolkit (les classes gardent le nom
+`DrBertMoE` même sans experts). Il se charge avec
 `AutoModel`, `AutoModelForMaskedLM`, `AutoModelForTokenClassification` ou
 `AutoModelForSequenceClassification`, en passant `trust_remote_code=True`.
 - L'export vérifie les sorties deux fois : en mémoire, puis une fois le modèle rechargé depuis le
@@ -190,7 +202,7 @@ encoders:
 
 - Le chemin entre dans le nom des runs : choisissez-le définitivement avant de lancer les runs.
   Écrivez-le en toutes lettres : un YAML ne remplace pas `$WORK`.
-- Un modèle MoE exécute son propre code. DrBenchmark ne l'accepte que si `config.yaml` le nomme,
+- Un modèle exporté avec son code (MoE, pre-norm, HC, mHC) exécute ce code. DrBenchmark ne l'accepte que si `config.yaml` le nomme,
   par le même chemin absolu, sans `/` final. Sinon, DrBenchmark refuse le modèle et affiche la
   ligne à ajouter :
 
@@ -221,7 +233,7 @@ Les options principales :
 | Section | Clés importantes |
 |---|---|
 | `data` | `train`/`valid` (préfixes, glob, `{path, repeat}` pour sur-échantillonner), `max_seq_length`, `num_workers` |
-| `model` | architecture DeBERTa (`hidden_size`, `num_hidden_layers`, `position_buckets`, `share_att_key`, `embedding_size`…), `attention_implementation: sdpa\|eager`, `gradient_checkpointing`, `moe.*` |
+| `model` | architecture DeBERTa (`hidden_size`, `num_hidden_layers`, `position_buckets`, `share_att_key`, `embedding_size`…), `attention_implementation: sdpa\|eager`, `gradient_checkpointing`, `moe.*`, `residual: post_norm\|pre_norm\|hc\|mhc`, `hyper_connections.*` (`rate`, `dynamic`, `gate_init`, `sinkhorn_iterations`, `scale_output_init`) |
 | `objective.masking` | `mask_prob`, `mask_token_prob`, `random_token_prob`, `whole_word` |
 | `objective.generator` | `mode: joint\|frozen`, `model` (surcharges : générateur = discriminateur + surcharges), `checkpoint` (mode frozen), `loss_weight`, `enhanced_mask_decoder` |
 | `objective.rtd` | `loss_weight` (50 DeBERTaV3, 1 ModernELECTRA), `embedding_sharing: gdes\|es\|copy\|none`, `head: debertav3\|electra\|modernelectra`, `temperature` / `temperature_schedule` |
@@ -301,17 +313,75 @@ fusionné `scaled_dot_product_attention`, ce qui évite de stocker la softmax.
   - Experts partagés optionnels.
   - Deux implémentations : `dropless` (exacte ; tous les experts restent dans le graphe, ce que DDP exige) et `capacity` (formes statiques, compatible `torch.compile`).
 
+### Pre-norm et hyper-connexions
+
+`model.residual` choisit la connexion autour de chaque sous-couche (attention, FFN ou MoE) :
+- `post_norm` : `x = LN(x + f(x))`, celle de DeBERTa et CamemBERTaV2. C'est la valeur par
+  défaut, et la seule exportée en `deberta-v2` standard.
+- `pre_norm` : `x = x + f(LN(x))`, puis une LayerNorm après la dernière couche.
+- `hc` et `mhc` : pre-norm avec `n = hyper_connections.rate` flux résiduels au lieu d'un.
+
+Les hyper-connexions sont dans `drbert/model/hyper_connections.py`.
+- **Principe.**
+  - L'embedding est copié dans les n flux.
+  - Chaque sous-couche lit une combinaison pondérée des flux.
+  - Les flux sont mélangés entre eux, puis chacun reçoit la sortie de la sous-couche, avec son
+    propre poids.
+  - Après la dernière couche, les flux sont moyennés puis normalisés. L'article HC les somme :
+    la sortie est la même après la LayerNorm finale.
+- **HC** ([Zhu et al., ICLR 2025](https://arxiv.org/abs/2409.19606)).
+  - Des connexions statiques, plus une partie dynamique calculée pour chaque token
+    (`dynamic: true`, la variante DHC de l'article).
+  - L'initialisation est celle de l'article : la sous-couche k lit le flux k mod n, le mélange
+    est l'identité, et la partie dynamique est nulle (échelles à 0,01).
+- **mHC** ([DeepSeek](https://arxiv.org/abs/2512.24880)).
+  - Le mélange est une matrice doublement stochastique : Sinkhorn-Knopp en 20 itérations, en
+    domaine logarithmique.
+  - Les poids de lecture et d'écriture passent par une sigmoïde (`2·sigmoid` pour l'écriture).
+  - À travers les couches, le produit des mélanges reste ainsi borné, alors qu'il peut exploser
+    avec HC.
+  - Avec 20 itérations, les colonnes ne somment à 1 qu'à environ 1 % près quand la matrice est
+    proche de l'identité, comme le relève [mHC-lite](https://arxiv.org/abs/2601.05732).
+    `sinkhorn_iterations` règle ce compromis.
+- **À l'initialisation**, les flux restent égaux : HC et mHC calculent exactement le pre-norm
+  (testé). Comparez-les donc à `mlm_prenorm.yaml`, qui sépare l'effet du pre-norm de celui des
+  flux.
+- **Choix que les articles ne précisent pas :**
+  - les sous-couches sont numérotées une par une (k = 2·couche pour l'attention, 2·couche + 1
+    pour le FFN) ;
+  - les biais initiaux de mHC reprennent l'initialisation de HC à travers la sigmoïde : lecture
+    ≈ 0,95 sur le flux k mod n, écriture 1, mélange ≈ 0,95 sur la diagonale ;
+  - `scale_output_init` vient de la section 4 de HC : l'écart-type initial des projections de
+    sortie (attention, second linéaire du FFN, experts) est multiplié par √n. Il est aussi
+    appliqué à mHC.
+- **Weight decay** : aucun sur la partie statique, appliqué aux matrices dynamiques (HC,
+  section 4). Les échelles, qui n'ont qu'une valeur, suivent la règle du toolkit : pas de
+  weight decay.
+- **Précision** : les flux et les coefficients restent en float32, même sous autocast bf16.
+- **Coût** :
+  - en mémoire, n copies du flux résiduel en float32 par sous-couche, gardées pour la
+    rétropropagation (le Sinkhorn, lui, est recalculé) ;
+  - en temps, des opérations élémentaires sans noyau fusionné. L'article mHC annonce +6,7 % avec
+    ses noyaux fusionnés ; ici, le surcoût sera plus élevé et n'a pas été mesuré sur H100.
+    Comparez les `tokens_per_sec` du premier job à ceux de `mlm.yaml`.
+  - `training.compile: true` fonctionne (vérifié sur CPU) et devrait réduire ce coût ;
+    `model.gradient_checkpointing: true` si la mémoire manque.
+- Le décodeur EMD (`enhanced_mask_decoder`) n'existe qu'en `post_norm`.
+
 ## Tests
 
 ```bash
-python -m pytest tests -q        # 70 tests, ~1 min sur CPU
+python -m pytest tests -q        # 92 tests, ~1 min sur CPU
 ```
 
 Couverture :
 - égalité avec `transformers` (buckets, encodeur, gradients sdpa/eager, checkpointing) ;
 - MoE comparé à une référence naïve ;
+- hyper-connexions : égalité avec le pre-norm à l'initialisation, Sinkhorn, gradients de tous
+  les poids, séparation des flux, checkpointing, bf16, weight decay ;
 - tokenizer, prétraitement, permutation, sampler distribué, masquage, fenêtres BWR ;
-- runs complets MLM / RTD (gdes, es, none) / RTD+BWR avec générateur gelé / MoE ;
+- runs complets MLM / RTD (gdes, es, none) / RTD+BWR avec générateur gelé / MoE / MLM pre-norm,
+  HC et mHC ;
 - reprise, export HF, DDP à 2 processus, arrêt par `SIGUSR1`.
 
 Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premier run sur H100
@@ -329,8 +399,10 @@ Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premi
   générateur RTD de CamemBERTaV2 n'est pas documentée publiquement ; `rtd.yaml` suit DeBERTaV3
   (même largeur, moitié de la profondeur).
 - **ModernELECTRA** utilise StableAdamW sans écrêtage. Ici c'est AdamW avec écrêtage à 1.0.
-- **Export HF des modèles MoE** : testé avec transformers 4.57. Le code exporté vise aussi
-  transformers 5, sans y avoir été exécuté.
+- **Export HF des modèles MoE, pre-norm, HC et mHC** : testé avec transformers 4.57. Le code
+  exporté vise aussi transformers 5, sans y avoir été exécuté pour pre-norm, HC et mHC.
+- **HC et mHC** : les deux articles les évaluent sur des modèles génératifs (OLMo pour HC, un MoE
+  de 27B pour mHC), pas sur un encodeur MLM. Leur gain ici est à mesurer sur DrBenchmark.
 - **Pistes de performance** :
   - FlexAttention pour calculer le biais DeBERTa sans matrice L×L ;
   - experts MoE en grouped-GEMM ;
