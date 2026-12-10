@@ -20,6 +20,8 @@ MOE_DEFAULTS = {
     # Weights of the auxiliary losses, added to the loss of a task while it is trained (0 to leave them out)
     "aux_loss_weight": 0.01,
     "z_loss_weight": 0.001,
+    # True: the MoE layers (router and experts) keep their pre-trained weights while a task is trained
+    "freeze": False,
 }
 
 

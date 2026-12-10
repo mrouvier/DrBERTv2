@@ -172,6 +172,11 @@ le code de ses classes (`trust_remote_code`) : `configuration_drbert_moe.py`,
 - Pendant le fine-tuning, la perte de la tâche inclut la perte auxiliaire des couches MoE, avec
   les poids du pré-entraînement (`moe.aux_loss_weight` et `moe.z_loss_weight` dans
   `config.json` ; mettez 0 pour l'enlever).
+- Pour ne fine-tuner que les parties non MoE, mettez `"freeze": true` dans `moe` de
+  `config.json`. Le routeur et les experts gardent alors leurs poids pré-entraînés : ils
+  sont chargés sans gradient, et le `Trainer` les laisse hors de son optimiseur. Faites-le
+  dans une copie de l'export : DrBenchmark la traite comme un autre modèle, avec ses propres
+  runs.
 - `drbert.export.load_native_model(<checkpoint>)` recharge toujours le modèle natif.
 
 **Évaluation avec [DrBenchmark](https://github.com/DrBenchmark/DrBenchmark).** Le dossier exporté
