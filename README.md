@@ -18,10 +18,15 @@ les hyper-connexions `hc` ([Hyper-Connections](https://arxiv.org/abs/2409.19606)
 ([mHC](https://arxiv.org/abs/2512.24880)), avec plusieurs flux résiduels (`mlm_prenorm.yaml`,
 `mlm_hc.yaml`, `mlm_mhc.yaml`).
 
+Deux options d'entraînement, désactivées par défaut : l'optimiseur **Muon**
+(`optimizer.name: muon`, `mlm_muon.yaml`) et la moyenne des derniers poids **LAWA**
+(`training.lawa.enabled: true`). En amont, deux commandes facultatives préparent les données : le
+dédoublonnage et la **réécriture par un LLM** (reformulation WRAP, traduction de PubMed).
+
 ## Sommaire
 
 1. [Installation](#installation)
-2. [Pipeline](#pipeline) : dédoublonnage → tokenizer → prétraitement → pré-entraînement → export
+2. [Pipeline](#pipeline) : dédoublonnage → tokenizer → prétraitement (+ données synthétiques) → pré-entraînement → export
 3. [Configuration YAML](#configuration-yaml)
 4. [Multi-GPU sur Jean Zay](#multi-gpu-sur-jean-zay)
 5. [Détails d'implémentation](#détails-dimplémentation)
@@ -32,17 +37,21 @@ les hyper-connexions `hc` ([Hyper-Connections](https://arxiv.org/abs/2409.19606)
 drbert/
   config.py                 schémas des configs (dataclasses), héritage YAML, surcharges
   tokenization/             entraînement du tokenizer (HF tokenizers), infos de vocabulaire
-  data/                     lecture du corpus, dédoublonnage, prétraitement binaire, dataset packé, masquage
+  data/                     lecture du corpus, dédoublonnage, réécriture par LLM, extraction PubMed,
+                            prétraitement binaire, dataset packé, masquage
   model/deberta.py          encodeur DeBERTa-v2/v3 (identique à transformers.DebertaV2Model)
   model/moe.py              couche Mixture-of-Experts
   model/hyper_connections.py  hyper-connexions HC et mHC
   model/heads.py            têtes MLM (+EMD), RTD, BWR
   objectives/               MLM, RTD / RTD+BWR
-  training/                 boucle DDP, optimiseur/schedulers, checkpoints, logs
-  dedup.py  train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py  env_check.py   (points d'entrée)
-configs/  dedup/ tokenizer/ preprocess/ pretrain/ debug/
-slurm/    scripts Jean Zay (dédoublonnage, tokenizer, prétraitement, pré-entraînement, chaînage, smoke test)
-tests/    104 tests (équivalence avec transformers, MoE, hyper-connexions, dédoublonnage, données, runs complets, DDP, signaux)
+  training/                 boucle DDP, optimiseurs (AdamW, Muon), schedulers, checkpoints, LAWA, logs
+  dedup.py  synthesize.py  pubmed.py  train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py
+  env_check.py              (points d'entrée)
+configs/  dedup/ synthetic/ tokenizer/ preprocess/ pretrain/ debug/
+slurm/    scripts Jean Zay (dédoublonnage, données synthétiques, tokenizer, prétraitement,
+          pré-entraînement, chaînage, smoke test)
+tests/    132 tests (équivalence avec transformers, MoE, hyper-connexions, Muon, LAWA, dédoublonnage,
+          données synthétiques, PubMed, runs complets, DDP, signaux)
 ```
 
 ## Installation
@@ -196,6 +205,85 @@ sbatch --array=0-15 slurm/jz_preprocess.slurm configs/preprocess/corpus.yaml 16 
 Avec `valid_every: 2000`, un document sur 2000 va dans `<prefix>_valid`. Avec N shards, utilisez
 `data.train: [".../train_?????"]` et `data.valid: [".../train_?????_valid"]`.
 
+### Étape 2 bis — Données synthétiques par LLM (optionnel)
+
+`python -m drbert.synthesize` fait réécrire des documents par un LLM, avec vLLM sur GPU. Deux
+configs sont fournies :
+- **reformulation** (`configs/synthetic/rephrase.yaml`), à la manière de WRAP
+  ([Maini et al. 2024](https://arxiv.org/abs/2401.16380)) : une partie du corpus (`fraction`) est
+  réécrite soit dans un style encyclopédique, soit en questions-réponses ;
+- **traduction** (`configs/synthetic/translate_pubmed.yaml`) : des résumés PubMed anglais traduits
+  en français, pour grossir la partie scientifique.
+
+Rien ne tourne tant que vous ne lancez pas la commande, et le pré-entraînement n'utilise ces
+données que si vous ajoutez leur préfixe à `data.train`.
+
+```bash
+# un GPU par shard ; relancez la même commande pour reprendre les shards qui n'ont pas fini en 20 h
+sbatch --array=0-15 slurm/jz_synthesize.slurm configs/synthetic/rephrase.yaml 16
+```
+
+**Ce que fait la commande.**
+- Un hachage du texte de chaque document décide s'il est réécrit, par quel shard et dans quel
+  style. Un job relancé fait donc les mêmes choix, et les shards ne se recouvrent pas.
+- Chaque document est découpé aux fins de phrases en morceaux d'au plus `chunk_tokens` tokens du
+  LLM : 300 comme dans WRAP, où les morceaux plus longs perdaient de l'information. Chaque morceau
+  est réécrit à part, puis les morceaux gardés sont recollés en un document.
+- Les sorties sont nettoyées : préambule (« Voici la reformulation : »), Markdown, formules de fin.
+  Elles sont rejetées si elles sont tronquées, identiques au morceau, trop courtes ou trop longues
+  (`length_ratio`), pas en français (`check_french`), ou sans le format demandé (`required` : les
+  lignes « Question : » et « Réponse : » du style `qa`).
+- Dans `output_dir` :
+  - `part-<shard>-<lot>.jsonl.gz` : un document par ligne, champ `text` ;
+  - `examples-<shard>.md` : des morceaux gardés et rejetés, **à relire après le premier lot** pour
+    juger les prompts ;
+  - `report-<shard>.json` : morceaux gardés, raisons des rejets, tokens générés, heures GPU.
+- Un job qui s'arrête reprend au lot suivant. Relancer dans le même `output_dir` avec d'autres
+  réglages (fraction, prompts, modèle…) est refusé, pour ne pas mélanger deux recettes.
+
+**Le LLM.**
+- Un modèle instruct avec un template de chat Hugging Face, téléchargé à l'avance dans
+  `llm.model` (pas d'internet sur les nœuds de calcul). Les configs proposent
+  Qwen3-30B-A3B-Instruct-2507, avec l'échantillonnage que conseille Qwen. Vérifiez que la licence
+  du modèle autorise l'usage de ses sorties pour entraîner un modèle.
+- vLLM impose sa propre version de torch : installez-le dans un env à part (`pip install vllm`),
+  puis `export DRBERT_ENV=$WORK/envs/vllm` avant `sbatch`.
+- `llm.backend: transformers` marche sans vLLM, sur n'importe quel appareil, mais bien plus
+  lentement : pour des essais.
+- **Coût.** WRAP générait environ 3 millions de tokens par heure et par A100 avec Mistral-7B : 85
+  milliards de tokens lui ont pris 25 000 heures GPU. Le log de chaque lot donne les tokens/s et
+  une ETA : extrapolez depuis le premier job avant d'augmenter `fraction`.
+
+**Traduction de PubMed.**
+1. Téléchargez la baseline depuis une machine qui a accès à internet (1 334 fichiers
+   `pubmed26n*.xml.gz` pour la baseline 2026) :
+   ```bash
+   wget -r -np -nd -A 'pubmed26n*.xml.gz' -P $SCRATCH/drbertv2/pubmed/baseline https://ftp.ncbi.nlm.nih.gov/pubmed/baseline/
+   ```
+2. Extrayez les résumés anglais (titre, puis une ligne par section) :
+   ```bash
+   python -m drbert.pubmed --input "$SCRATCH/drbertv2/pubmed/baseline/*.xml.gz" --output $SCRATCH/drbertv2/pubmed/abstracts_en --min-year 2000
+   ```
+   Les citations qui ont déjà un résumé français dans PubMed sont écartées. `--language fre`
+   extrait ces résumés français tels quels, sans traduction, dans un autre dossier.
+3. Traduisez :
+   `sbatch --array=0-15 slurm/jz_synthesize.slurm configs/synthetic/translate_pubmed.yaml 16`.
+
+Conditions de la NLM : la citer comme source. Certains résumés restent sous le droit d'auteur de
+leurs éditeurs, et la NLM recommande de prendre un avis juridique avant de rediffuser des données
+qui en dérivent.
+
+**Utilisation dans le pré-entraînement.**
+- Prétraitez les sorties comme à l'étape 2, dans un préfixe à part : `corpus.files:
+  [".../rephrase/part-*.jsonl.gz"]` (pas `*` : les `.json` du dossier seraient lus comme corpus),
+  `text_field: text` et `valid_every: 0`, la validation restant sur le vrai corpus.
+- Ajoutez ce préfixe à `data.train`, éventuellement répété :
+  `data.train: [".../train_?????", {path: ".../rephrase_?????", repeat: 1}]`. Comparez à un run
+  sans, dans un autre `output_dir`.
+- WRAP mélange vrai et synthétique à 1:1. Son style questions-réponses donne ses meilleurs
+  résultats, et garder le vrai corpus reste nécessaire. WRAP n'a testé que des décodeurs : l'effet
+  sur un encodeur MLM est à mesurer sur DrBenchmark.
+
 ### Étape 3 — Pré-entraînement
 
 ```bash
@@ -212,15 +300,19 @@ sbatch slurm/jz_pretrain.slurm configs/pretrain/rtd_stage2_1024.yaml # étape 2 
 sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_prenorm.yaml     # MLM en pre-norm (référence des deux suivants)
 sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_hc.yaml          # MLM avec Hyper-Connections
 sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_mhc.yaml         # MLM avec mHC
+sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_muon.yaml        # MLM avec Muon au lieu d'AdamW
 ```
 
 N'importe quelle valeur se surcharge en fin de ligne :
 `sbatch slurm/jz_pretrain.slurm configs/pretrain/rtd.yaml training.max_steps=50000 model.moe.enabled=true`.
+LAWA s'active de la même façon sur n'importe quel run : `training.lawa.enabled=true` (voir
+[Muon et LAWA](#muon-et-lawa)).
 
 Un run produit dans `output_dir` :
 - `config.yaml` (config résolue) ;
 - `metrics.jsonl` et `tensorboard/` ;
 - `checkpoint-XXXXXXXX/` (les `keep_last` derniers), plus le pointeur `latest` ;
+- `lawa/` avec LAWA : les poids des `training.lawa.k` derniers instantanés ;
 - `DONE` à la fin.
 
 ### Étape 4 — Export Hugging Face
@@ -228,7 +320,11 @@ Un run produit dans `output_dir` :
 ```bash
 python -m drbert.export_hf --checkpoint $SCRATCH/drbertv2/runs/base-rtd --part discriminator --output $WORK/drbertv2/hf/drbertv2-base
 python -m drbert.export_hf --checkpoint $SCRATCH/drbertv2/runs/base-mlm --output $WORK/drbertv2/hf/drbertv2-base-mlm
+python -m drbert.export_hf --checkpoint $SCRATCH/drbertv2/runs/base-mlm --average lawa --output $WORK/drbertv2/hf/drbertv2-base-mlm-lawa
 ```
+
+`--average lawa` exporte la moyenne des instantanés LAWA du run (`--average-last N` : les N
+derniers), `--average checkpoints` celle des checkpoints gardés, pour un run entraîné sans LAWA.
 
 Le modèle exporté (`deberta-v2`, avec le tokenizer) se charge avec
 `AutoModel.from_pretrained(...)`, comme `almanach/camembertav2-base`. L'export recalcule les
@@ -434,10 +530,55 @@ Les hyper-connexions sont dans `drbert/model/hyper_connections.py`.
     `model.gradient_checkpointing: true` si la mémoire manque.
 - Le décodeur EMD (`enhanced_mask_decoder`) n'existe qu'en `post_norm`.
 
+### Muon et LAWA
+
+**Muon** ([Liu et al. 2025](https://arxiv.org/abs/2502.16982)), `optimizer.name: muon`, dans
+`drbert/training/muon.py`.
+- **Mise à jour.** Pour chaque matrice de poids : momentum de Nesterov (0,95), orthogonalisé par 5
+  itérations de Newton-Schulz (coefficients de K. Jordan, en bf16 sur GPU), multiplié par
+  0,2·√max(lignes, colonnes), plus le weight decay découplé. Ce facteur donne aux mises à jour la
+  taille de celles d'AdamW : `lr` et `weight_decay` se reprennent tels quels, ce que fait
+  `mlm_muon.yaml`.
+- **Restent sur AdamW** (`betas`, `eps`) : les biais et les vecteurs (normes), et les paramètres
+  dont le nom contient une chaîne de `optimizer.muon.adamw_params`, c'est-à-dire les embeddings
+  (le décodeur MLM leur est lié), les routeurs MoE, les hyper-connexions et le classifieur RTD.
+  L'article met sur AdamW les embeddings, la tête de sortie et les normes ; le reste de ce choix
+  est propre au toolkit.
+- **Experts MoE** (`[experts, entrée, sortie]`) : une orthogonalisation par expert. C'est pour cela,
+  et pour tourner avec torch < 2.9, que le toolkit a sa propre implémentation plutôt que
+  `torch.optim.Muon`, qui n'accepte que des matrices 2-D.
+- Un seul optimiseur porte les deux algorithmes : schedulers, `lr_multipliers`, écrêtage, fp16 et
+  checkpoints fonctionnent sans changement. Un run AdamW ne reprend pas en Muon (états
+  différents) : passez par `init_from`.
+- **Attention au fine-tuning.** Dans Liu et al. (table 6), un modèle pré-entraîné avec Muon puis
+  fine-tuné avec AdamW perd l'avantage de Muon : il fait même un peu moins bien qu'AdamW → AdamW
+  sur MMLU et HumanEval. Or DrBenchmark fine-tune avec AdamW : un résultat décevant ne suffit pas à
+  écarter Muon.
+- Moonlight utilise un weight decay de 0,1 ; `mlm_muon.yaml` garde le 0,01 de `mlm.yaml` pour ne
+  changer que l'optimiseur.
+
+**LAWA** ([Kaddour 2022](https://arxiv.org/abs/2209.14981)), `training.lawa`, dans
+`drbert/training/lawa.py`.
+- Tous les `every` pas, les poids sont sauvés dans `<output_dir>/lawa/`, et les `k` derniers sont
+  gardés. Comme les checkpoints, ils survivent à la fin d'un job ; à la reprise, ceux sauvés
+  après le checkpoint repris sont refaits.
+- L'entraînement continue avec les poids bruts, comme dans l'article : la moyenne ne sert qu'à
+  l'évaluation et à l'export.
+- À chaque évaluation, la moyenne est évaluée sur les mêmes masques que les poids bruts :
+  métriques `lawa_*` dans `metrics.jsonl` et TensorBoard. Comparez `lawa_mlm_loss` à `mlm_loss`.
+- Coût : `k` fois les poids en float32 sur disque (mesuré : 0,44 Go par instantané pour le MLM
+  base, 0,72 Go pour le RTD avec son générateur), et une évaluation en plus.
+- Dans l'article (RoBERTa-base, MLM sur WikiText-103 pendant 200 époques), la moyenne des 6
+  derniers instantanés, un par époque, atteint la meilleure perte de validation d'Adam environ 45
+  époques plus tôt, et finit plus bas. Au-delà de 16 instantanés, c'est moins bien. Ici une époque
+  fait beaucoup de pas : `every` est à régler (1000 dans `base.yaml`).
+  [Sanyal et al. 2023](https://arxiv.org/abs/2306.03241) trouvent les gains les plus nets avec un
+  lr élevé et des instantanés espacés.
+
 ## Tests
 
 ```bash
-python -m pytest tests -q        # 104 tests, ~1 min sur CPU
+python -m pytest tests -q        # 132 tests, quelques minutes sur CPU
 ```
 
 Couverture :
@@ -449,6 +590,14 @@ Couverture :
 - dédoublonnage : estimation de la similarité par MinHash, union-find comparé à une référence,
   doublons exacts, quasi-doublons et gabarits, formats txt (ligne, paragraphe, fichier), gz,
   jsonl et parquet, résultat identique avec 1 et 2 processus ;
+- Muon : Newton-Schulz (valeurs singulières, experts 3-D), taille des mises à jour, branche AdamW
+  identique à `torch.optim.AdamW`, répartition des paramètres, runs MLM-MoE et RTD-HC avec
+  reprise ;
+- LAWA : moyenne, restauration des poids après l'évaluation, instantanés pendant l'entraînement,
+  métriques `lawa_*`, export de la moyenne (LAWA et checkpoints), reprise après un job interrompu ;
+- données synthétiques : découpage en morceaux, nettoyage et contrôles des sorties, sélection et
+  shards déterministes, reprise après un job tué, refus de réglages différents, backend
+  transformers avec un petit Llama aléatoire ; extraction PubMed (anglais, français, filtres) ;
 - runs complets MLM / RTD (gdes, es, none) / RTD+BWR avec générateur gelé / MoE / MLM pre-norm,
   HC et mHC ;
 - reprise, export HF, DDP à 2 processus, arrêt par `SIGUSR1`.
@@ -472,6 +621,12 @@ Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premi
   exporté vise aussi transformers 5, sans y avoir été exécuté pour pre-norm, HC et mHC.
 - **HC et mHC** : les deux articles les évaluent sur des modèles génératifs (OLMo pour HC, un MoE
   de 27B pour mHC), pas sur un encodeur MLM. Leur gain ici est à mesurer sur DrBenchmark.
+- **vLLM** n'est pas installé dans l'environnement de test : la réécriture a été exécutée avec un
+  faux LLM et avec transformers, pas avec vLLM. Les prompts n'ont été essayés sur aucun vrai LLM :
+  relisez `examples-<shard>.md` après le premier lot.
+- **Muon et LAWA** : testés sur CPU en un seul processus. L'évaluation LAWA en multi-GPU (la
+  moyenne lue par le rang 0 puis diffusée) n'a pas été exécutée. Aucune étude publiée de Muon sur
+  un encodeur MLM n'a été trouvée.
 - **Dédoublonnage** : les paires de quasi-doublons ne sont pas vérifiées (seuil probabiliste,
   voir l'étape 0), et chaque fichier est traité par un seul processus. La sortie `.zst` n'a pas
   été testée (zstandard absent de l'environnement de test).

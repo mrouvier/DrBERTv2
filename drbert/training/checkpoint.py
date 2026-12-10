@@ -13,7 +13,7 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -29,6 +29,13 @@ def _is_complete(path: Path) -> bool:
     return path.is_dir() and (path / "model.pt").is_file() and (path / "trainer_state.json").is_file()
 
 
+def complete_checkpoints(run_dir) -> List[Tuple[Path, int]]:
+    """(directory, step) of the complete checkpoints of a run, oldest first."""
+    found = [(p, int(p.name[len(CHECKPOINT_PREFIX):])) for p in Path(run_dir).glob(f"{CHECKPOINT_PREFIX}*")
+             if not p.name.endswith(".tmp") and _is_complete(p)]
+    return sorted(found, key=lambda item: item[1])
+
+
 def latest_checkpoint(run_dir: Path) -> Optional[Path]:
     run_dir = Path(run_dir)
     pointer = run_dir / "latest"
@@ -36,11 +43,8 @@ def latest_checkpoint(run_dir: Path) -> Optional[Path]:
         candidate = run_dir / pointer.read_text().strip()
         if _is_complete(candidate):
             return candidate
-    candidates = sorted(
-        (p for p in run_dir.glob(f"{CHECKPOINT_PREFIX}*") if not p.name.endswith(".tmp") and _is_complete(p)),
-        key=lambda p: int(p.name[len(CHECKPOINT_PREFIX):]),
-    )
-    return candidates[-1] if candidates else None
+    candidates = complete_checkpoints(run_dir)
+    return candidates[-1][0] if candidates else None
 
 
 def resolve_checkpoint_dir(path) -> Optional[Path]:
@@ -112,11 +116,7 @@ class CheckpointManager:
     def _cleanup(self) -> None:
         if self.keep_last <= 0:
             return
-        checkpoints = sorted(
-            (p for p in self.output_dir.glob(f"{CHECKPOINT_PREFIX}*") if not p.name.endswith(".tmp") and _is_complete(p)),
-            key=lambda p: int(p.name[len(CHECKPOINT_PREFIX):]),
-        )
-        for old in checkpoints[: -self.keep_last]:
+        for old, _ in complete_checkpoints(self.output_dir)[: -self.keep_last]:
             shutil.rmtree(old, ignore_errors=True)
 
     @staticmethod

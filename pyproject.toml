@@ -24,6 +24,8 @@ dev = ["pytest"]
 [project.scripts]
 drbert-train-tokenizer = "drbert.train_tokenizer:main"
 drbert-dedup = "drbert.dedup:main"
+drbert-synthesize = "drbert.synthesize:main"
+drbert-pubmed = "drbert.pubmed:main"
 drbert-preprocess = "drbert.preprocess:main"
 drbert-pretrain = "drbert.pretrain:main"
 drbert-export-hf = "drbert.export_hf:main"

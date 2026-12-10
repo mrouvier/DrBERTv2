@@ -1,0 +1,22 @@
+# =============================================================================
+# MLM avec Muon (Liu et al. 2025) au lieu d'AdamW ; tous les autres réglages de mlm.yaml sont inchangés
+#   bash slurm/jz_chain.sh 5 slurm/jz_pretrain.slurm configs/pretrain/mlm_muon.yaml
+# Muon met à jour les matrices de poids ; les embeddings, biais, normes et adamw_params restent sur
+# AdamW (optimizer.betas, eps). Le facteur 0.2 x sqrt(max(lignes, colonnes)) donne aux mises à jour la
+# taille de celles d'AdamW : lr et weight_decay de mlm.yaml se reprennent tels quels.
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-muon
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-muon
+
+optimizer:
+  name: muon
+  muon:
+    momentum: 0.95               # momentum de Nesterov
+    nesterov: true
+    ns_steps: 5                  # itérations de Newton-Schulz
+    update_scale: 0.2            # RMS des mises à jour d'AdamW
+    # sous-chaînes des noms de paramètres laissés à AdamW (en plus des biais et des vecteurs) :
+    # embeddings (et décodeur MLM lié), routeurs MoE, hyper-connexions, classifieur RTD
+    adamw_params: [embeddings, router, _hc., classifier]

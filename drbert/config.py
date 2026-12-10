@@ -358,6 +358,82 @@ class DedupConfig:
             raise ConfigError("dedup.num_workers must be >= 0")
 
 
+@dataclass
+class StyleConfig:
+    """One way of rewriting a document (synthesize.styles): the instruction and the checks of the output."""
+
+    prompt: str = ""  # instruction; the chunk to rewrite follows it after a blank line
+    length_ratio: List[float] = field(default_factory=lambda: [0.5, 2.0])  # output / input characters
+    required: List[str] = field(default_factory=list)  # regular expressions the output must match
+
+    def __post_init__(self):
+        if not self.prompt.strip():
+            raise ConfigError("the prompt is empty")
+        if len(self.length_ratio) != 2 or not 0.0 <= self.length_ratio[0] < self.length_ratio[1]:
+            raise ConfigError("length_ratio must be [min, max] with 0 <= min < max")
+        for pattern in self.required:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ConfigError(f"required: invalid regular expression {pattern!r} ({exc})") from None
+
+
+@dataclass
+class LLMConfig:
+    """The LLM that rewrites the documents (synthesize.llm)."""
+
+    backend: str = "vllm"  # vllm (GPU, fast) | transformers (any device, slow: tests, small runs)
+    model: str = ""  # local directory of an instruct model with a chat template (no internet on compute nodes)
+    dtype: str = "bfloat16"
+    tensor_parallel_size: int = 1  # vllm: GPUs per model
+    gpu_memory_utilization: float = 0.9  # vllm
+    max_model_len: int = 4096  # vllm: prompt + output tokens
+    temperature: float = 0.7  # 0: greedy decoding
+    top_p: float = 0.9
+    top_k: int = 0  # 0: all tokens
+    max_new_tokens: int = 1024  # longer outputs are truncated, hence dropped
+    batch_size: int = 8  # transformers: prompts per generate() call (vllm schedules them itself)
+    chat_template_kwargs: Dict[str, Any] = field(default_factory=lambda: {"enable_thinking": False})
+    seed: int = 0
+
+    def __post_init__(self):
+        _check_choice("llm.backend", self.backend, ("vllm", "transformers"))
+        if self.max_new_tokens < 1 or self.batch_size < 1 or self.tensor_parallel_size < 1:
+            raise ConfigError("llm.max_new_tokens, batch_size and tensor_parallel_size must be >= 1")
+
+
+@dataclass
+class SynthesizeConfig:
+    """Rewriting of documents by an LLM (python -m drbert.synthesize): rephrasing in the manner of WRAP
+    (Maini et al. 2024) or translation, e.g. of PubMed abstracts into French."""
+
+    corpus: CorpusConfig = field(default_factory=CorpusConfig)  # files, format, text_field, txt_mode, min_chars
+    id_field: Optional[str] = None  # jsonl field naming a document in the output (default: file:number)
+    output_dir: str = ""  # jsonl.gz parts (text field: text), to preprocess like the corpus
+    fraction: float = 1.0  # share of the documents rewritten, chosen by a hash of their text and the seed
+    styles: Dict[str, Any] = field(default_factory=dict)  # name -> StyleConfig; one style per document
+    system_prompt: Optional[str] = None
+    chunk_tokens: int = 300  # documents are rewritten by chunks of at most this many LLM tokens (WRAP: 300)
+    min_words: int = 20  # shorter documents are not rewritten
+    check_french: bool = True  # drop the outputs that do not look French
+    docs_per_file: int = 1000  # documents per output part: the unit of resumption
+    num_examples: int = 20  # (chunk, output) pairs shown in examples-<shard>.md, kept and dropped
+    seed: int = 0
+    llm: LLMConfig = field(default_factory=LLMConfig)
+
+    def __post_init__(self):
+        if not 0.0 < self.fraction <= 1.0:
+            raise ConfigError("fraction must be in (0, 1]")
+        if not self.styles:
+            raise ConfigError("styles: give at least one style (name: {prompt: ...})")
+        self.styles = {name: from_dict(StyleConfig, value, f"styles.{name}") for name, value in self.styles.items()}
+        if self.chunk_tokens < 16 or self.docs_per_file < 1:
+            raise ConfigError("chunk_tokens must be >= 16 and docs_per_file >= 1")
+        corpus = self.corpus
+        if corpus.sample_rate != 1.0 or corpus.max_documents is not None or corpus.max_characters is not None:
+            raise ConfigError("corpus.sample_rate / max_documents / max_characters: use fraction instead")
+
+
 # =============================================================================
 # Model schemas
 # =============================================================================
@@ -593,17 +669,38 @@ class DataConfig:
 
 
 @dataclass
+class MuonConfig:
+    """optimizer.name: muon (Liu et al. 2025, "Muon is Scalable for LLM Training"). The weight matrices are
+    updated by Muon; embeddings, biases, norms and the parameters matching ``adamw_params`` by AdamW
+    (optimizer.betas, optimizer.eps). Both use optimizer.lr, lr_multipliers and weight_decay."""
+
+    momentum: float = 0.95
+    nesterov: bool = True
+    ns_steps: int = 5  # Newton-Schulz iterations
+    update_scale: float = 0.2  # update x update_scale x sqrt(max(rows, cols)): RMS of an AdamW update
+    # substrings of parameter names left to AdamW: embeddings, MoE routers, hyper-connections, RTD classifier
+    adamw_params: List[str] = field(default_factory=lambda: ["embeddings", "router", "_hc.", "classifier"])
+
+    def __post_init__(self):
+        if not 0.0 <= self.momentum < 1.0:
+            raise ConfigError("optimizer.muon.momentum must be in [0, 1)")
+        if self.ns_steps < 1:
+            raise ConfigError("optimizer.muon.ns_steps must be >= 1")
+
+
+@dataclass
 class OptimizerConfig:
-    name: str = "adamw"
+    name: str = "adamw"  # adamw | muon
     lr: float = 6e-4
     betas: List[float] = field(default_factory=lambda: [0.9, 0.98])
     eps: float = 1e-6
     weight_decay: float = 0.01
-    fused: bool = True  # fused CUDA kernel when available
+    fused: bool = True  # fused CUDA kernel when available (AdamW)
     lr_multipliers: Dict[str, float] = field(default_factory=dict)  # {substring of param name: multiplier}
+    muon: MuonConfig = field(default_factory=MuonConfig)
 
     def __post_init__(self):
-        _check_choice("optimizer.name", self.name, ("adamw",))
+        _check_choice("optimizer.name", self.name, ("adamw", "muon"))
         if len(self.betas) != 2:
             raise ConfigError("optimizer.betas must contain two values")
 
@@ -620,6 +717,24 @@ class SchedulerConfig:
     def __post_init__(self):
         _check_choice("scheduler.type", self.type, ("constant", "linear", "cosine", "polynomial", "wsd"))
         _check_choice("scheduler.decay_shape", self.decay_shape, ("linear", "sqrt", "cosine"))
+
+
+@dataclass
+class LawaConfig:
+    """Latest weight averaging (LAWA, Kaddour 2022): every ``every`` steps, the weights are saved to
+    <output_dir>/lawa/ (the last ``k`` snapshots are kept). Training goes on with the raw weights; the
+    average of the snapshots is evaluated (metrics lawa_*) and exported with export_hf --average lawa."""
+
+    enabled: bool = False
+    k: int = 6  # snapshots averaged (Kaddour 2022: 6, worse beyond 16)
+    every: int = 0  # steps between two snapshots (0: training.save_every)
+    eval: bool = True  # evaluate the average at each evaluation, besides the raw weights
+
+    def __post_init__(self):
+        if self.k < 1:
+            raise ConfigError("training.lawa.k must be >= 1")
+        if self.every < 0:
+            raise ConfigError("training.lawa.every must be >= 0")
 
 
 @dataclass
@@ -641,11 +756,14 @@ class TrainingConfig:
     init_from: Optional[str] = None  # load model weights only (e.g. stage 2 from stage 1)
     ddp_find_unused_parameters: bool = False
     ddp_bucket_cap_mb: int = 100
+    lawa: LawaConfig = field(default_factory=LawaConfig)
 
     def __post_init__(self):
         _check_choice("training.precision", self.precision, ("bf16", "fp16", "fp32"))
         if self.global_batch_size % self.micro_batch_size != 0:
             raise ConfigError("training.global_batch_size must be a multiple of micro_batch_size")
+        if self.lawa.enabled and (self.lawa.every or self.save_every) <= 0:
+            raise ConfigError("training.lawa.every must be > 0 when training.save_every is not")
 
 
 @dataclass
