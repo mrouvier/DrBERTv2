@@ -255,11 +255,18 @@ sbatch --array=0-15 slurm/jz_synthesize.slurm configs/synthetic/rephrase.yaml 16
   une ETA : extrapolez depuis le premier job avant d'augmenter `fraction`.
 
 **Traduction de PubMed.**
-1. Téléchargez la baseline depuis une machine qui a accès à internet (1 334 fichiers
-   `pubmed26n*.xml.gz` pour la baseline 2026) :
+1. Téléchargez la baseline depuis une machine qui a accès à internet, par exemple une frontale de
+   Jean Zay (1 334 fichiers `pubmed26n*.xml.gz` pour la baseline 2026, environ 50 Go) :
    ```bash
-   wget -r -np -nd -A 'pubmed26n*.xml.gz' -P $SCRATCH/drbertv2/pubmed/baseline https://ftp.ncbi.nlm.nih.gov/pubmed/baseline/
+   wget -nv -r -np -nd -c -e robots=off -A 'pubmed26n*.xml.gz' -P $SCRATCH/drbertv2/pubmed/baseline https://ftp.ncbi.nlm.nih.gov/pubmed/baseline/
    ```
+   - `-e robots=off` est indispensable : le `robots.txt` de NCBI interdit tout le site aux robots,
+     et wget le respecte en mode récursif. Sans cette option, il ne télécharge aucun fichier.
+   - `-c` reprend les fichiers incomplets : après une interruption, relancez la même commande.
+     Le téléchargement est terminé quand wget affiche `FINISHED` et que le dossier contient les
+     1 334 fichiers.
+   - Lancez-la en arrière-plan, avec un log d'une ligne par fichier grâce à `-nv` :
+     `nohup wget … > wget.log 2>&1 &`.
 2. Extrayez les résumés anglais (titre, puis une ligne par section) :
    ```bash
    python -m drbert.pubmed --input "$SCRATCH/drbertv2/pubmed/baseline/*.xml.gz" --output $SCRATCH/drbertv2/pubmed/abstracts_en --min-year 2000
