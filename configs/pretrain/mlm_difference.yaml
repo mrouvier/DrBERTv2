@@ -1,0 +1,32 @@
+# =============================================================================
+# MLM avec Difference-Masking (Wilf et al., Findings of EMNLP 2023, « Difference-Masking: Choosing
+# What to Mask in Continued Pretraining ») : les mots les plus propres au domaine médical (TF-ICF :
+# fréquence médicale / fréquence généraliste) servent d'ancres, et chaque mot est tiré avec un poids
+# d'autant plus fort qu'il est proche d'une ancre (cosinus des embeddings d'un encodeur figé).
+#   1) table (CPU)  : sbatch slurm/jz_masking_vocab.slurm configs/pretrain/mlm_difference.yaml
+#   2) entraînement : bash slurm/jz_chain.sh 5 slurm/jz_pretrain.slurm configs/pretrain/mlm_difference.yaml
+# Il faut un corpus généraliste prétraité avec le même tokenizer (reference_data), ou un fichier de
+# fréquences de mots (reference_frequencies: .../general_freq.tsv, une ligne « mot<TAB>compte »).
+# L'encodeur (embedding_model) est un dossier local : pas d'internet sur les nœuds de calcul.
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-difference
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-difference
+
+objective:
+  masking:
+    strategy: difference
+    mask_prob: 0.15                  # article : 0.25
+    vocabulary_path: $WORK/drbertv2/masking/difference.npz
+    domain_frequencies: $WORK/drbertv2/masking/counts-domain     # comptes de data.train (corpus médical)
+    reference_frequencies: $WORK/drbertv2/masking/counts-general # comptes du corpus généraliste
+    reference_data:                  # corpus généraliste prétraité (drbert.preprocess, même tokenizer)
+      - $SCRATCH/drbertv2/data/general/train
+    difference:
+      use_semantic_anchors: true     # false : poids = TF-ICF du mot lui-même, sans ancres ni encodeur
+      num_anchors: 1000              # article : 20 était le meilleur sur ses deux tâches
+      embedding_model: $WORK/models/DrBERT-7GB   # copie locale de Dr-BERT/DrBERT-7GB (ou CamemBERT...)
+      embedded_words: 100000         # les mots les plus fréquents ; les autres ont le poids médian
+      min_frequency: 10
+      random_ratio: 0.0              # part du budget tirée uniformément (article : 0)

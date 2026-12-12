@@ -1,0 +1,13 @@
+# =============================================================================
+# RealFormer avec la moyenne cumulative des scores : R_l = (S_l + (l-1) R_(l-1)) / l, la moyenne de
+# S_1 .. S_l. C'est l'option de l'article et du code officiel pour les modèles de 30 couches et plus,
+# où la somme grandit avec la profondeur.
+#   bash slurm/jz_chain.sh 6 slurm/jz_pretrain.slurm configs/pretrain/mlm_realformer_mean.yaml
+# =============================================================================
+inherit: mlm_realformer.yaml
+
+run_name: drbertv2-base-mlm-realformer-mean
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-realformer-mean
+
+model:
+  residual_attention: mean

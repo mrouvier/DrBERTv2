@@ -1,0 +1,36 @@
+# =============================================================================
+# MLM avec Domain-Aware PMI-Masking : PMI-Masking (Levine et al. 2021) et Difference-Masking
+# (Wilf et al. 2023) combinés. Chaque n-gramme g du corpus médical a deux scores :
+#   S_PMI(g)    = PMI_n(g), la cohésion de l'expression ;
+#   S_domain(g) = log((P_med(g) + e) / (P_general(g) + e)), sa spécificité médicale ;
+# ramenés à leur rang centile dans sa longueur (Ŝ dans [0, 1]), puis combinés :
+#   S(g) = (pmi_weight x Ŝ_PMI(g) + domain_weight x Ŝ_domain(g)) / (pmi_weight + domain_weight).
+# Les vocabulary_size n-grammes de S le plus haut sont des unités ; les unités (n-grammes et autres
+# mots) sont tirées avec le poids S, sauf random_ratio du budget, tiré uniformément pour ne pas
+# négliger les mots généralistes, la syntaxe ou les marqueurs de négation.
+#   1) table (CPU)  : sbatch slurm/jz_masking_vocab.slurm configs/pretrain/mlm_domain_pmi.yaml
+#   2) entraînement : bash slurm/jz_chain.sh 5 slurm/jz_pretrain.slurm configs/pretrain/mlm_domain_pmi.yaml
+# Les comptes (counts-domain, counts-general) sont partagés avec mlm_pmi.yaml et mlm_difference.yaml.
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-domain-pmi
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-domain-pmi
+
+objective:
+  masking:
+    strategy: domain_pmi
+    mask_prob: 0.15
+    vocabulary_path: $WORK/drbertv2/masking/domain_pmi.npz
+    domain_frequencies: $WORK/drbertv2/masking/counts-domain
+    reference_frequencies: $WORK/drbertv2/masking/counts-general
+    reference_data:
+      - $SCRATCH/drbertv2/data/general/train
+    domain_pmi:
+      pmi_weight: 0.5
+      domain_weight: 0.5
+      random_ratio: 0.3              # 30 % du budget tirés uniformément
+      min_frequency: 10
+      min_ngram: 2
+      max_ngram: 5
+      vocabulary_size: 800000

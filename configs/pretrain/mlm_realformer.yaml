@@ -1,0 +1,18 @@
+# =============================================================================
+# MLM avec l'attention résiduelle de RealFormer (He et al., Findings of ACL 2021, « RealFormer:
+# Transformer Likes Residual Attention ») ; tous les autres réglages de mlm.yaml sont inchangés
+#   bash slurm/jz_chain.sh 6 slurm/jz_pretrain.slurm configs/pretrain/mlm_realformer.yaml
+# Chaque couche ajoute à ses scores d'attention (avant le softmax) ceux de la couche précédente :
+# softmax(R_l) avec R_l = S_l + R_(l-1). Aucun paramètre en plus ; un pas est un peu plus lent
+# (+6 à 7 % mesuré sur Mac, à vérifier dans tokens_per_sec) : un job de plus que mlm.yaml, ceux en
+# trop s'arrêtent dès que le run est fini.
+# Variantes : mlm_realformer_mean.yaml, mlm_realformer_learned.yaml.
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-realformer
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-realformer
+
+model:
+  # RealFormer
+  residual_attention: sum        # none (DeBERTa) | sum | mean | learned

@@ -1,6 +1,7 @@
 """Vocabulary information needed by masking and the objectives."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass, field
@@ -60,6 +61,7 @@ class VocabInfo:
     special_ids: List[int] = field(default_factory=list)
     word_start: List[bool] = field(default_factory=list)  # token id -> starts a new word
     path: str = ""
+    fingerprint: str = ""  # hash of the vocabulary (token -> id): the masking tables check they match it
 
     @classmethod
     def from_pretrained(cls, path: str) -> "VocabInfo":
@@ -87,7 +89,13 @@ class VocabInfo:
             special_ids=sorted(i for i in special if i is not None and 0 <= i < size),
             word_start=_word_start_table(tok, size, special),
             path=str(path),
+            fingerprint=vocabulary_fingerprint(tok),
         )
+
+
+def vocabulary_fingerprint(tok) -> str:
+    items = sorted(tok.get_vocab().items(), key=lambda item: item[1])
+    return hashlib.sha1(json.dumps(items, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
 def _word_start_table(tok, size: int, special: set) -> List[bool]:

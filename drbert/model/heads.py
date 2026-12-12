@@ -65,8 +65,10 @@ class MaskedLMModel(nn.Module):
                 raise ValueError("Enhanced mask decoder: sequence longer than max_position_embeddings")
             query = self.emd_position_embeddings.weight[:length].unsqueeze(0) + hidden
             last_layer = self.backbone.encoder.layer[-1]
-            for _ in range(2):
-                query, layer_aux = self.backbone.encoder.run_layer(last_layer, hidden, out.context, query_states=query)
+            for _ in range(2):  # residual attention: both reruns of the last layer add the scores of layer L-1
+                query, layer_aux, _ = self.backbone.encoder.run_layer(
+                    last_layer, hidden, out.context, query_states=query, prev_scores=out.context.attention_scores
+                )
                 if layer_aux is not None:
                     aux.append(layer_aux)
             hidden = query

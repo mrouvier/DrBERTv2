@@ -1,0 +1,15 @@
+# =============================================================================
+# MLM avec des FFN GeGLU (Shazeer 2020, « GLU Variants Improve Transformer » ; ModernBERT) au lieu du
+# FFN de DeBERTa ; tous les autres réglages de mlm.yaml sont inchangés
+#   bash slurm/jz_chain.sh 5 slurm/jz_pretrain.slurm configs/pretrain/mlm_geglu.yaml
+# FFN(x) = (GELU(x W + b) * (x V + c)) W2 + b2 : trois matrices au lieu de deux. Comme dans l'article,
+# intermediate_size passe de 3072 à 2048 (x 2/3) pour garder les paramètres et le calcul de mlm.yaml.
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-geglu
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-geglu
+
+model:
+  ffn_type: geglu                # standard (DeBERTa) | geglu | swiglu
+  intermediate_size: 2048        # 3072 x 2/3 : mêmes paramètres et même calcul que le FFN standard

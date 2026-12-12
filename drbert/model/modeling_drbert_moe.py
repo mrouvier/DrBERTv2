@@ -1,6 +1,8 @@
 """Hugging Face models of the checkpoints exported with their code: a DeBERTa-v2/v3 encoder in which
 the feed-forward layer of some layers is a Mixture of Experts (top-k routing), and/or with pre-norm or
-hyper-connections (HC, mHC) around its sub-layers (``residual`` in config.json).
+hyper-connections (HC, mHC) around its sub-layers (``residual`` in config.json), and/or with gated
+feed-forward layers, GeGLU or SwiGLU (``ffn_type`` in config.json), and/or with residual attention,
+RealFormer (``residual_attention`` in config.json).
 
     model = AutoModelForTokenClassification.from_pretrained(path, trust_remote_code=True, num_labels=9)
 
@@ -29,7 +31,7 @@ from transformers import PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput, MaskedLMOutput, SequenceClassifierOutput, TokenClassifierOutput
 
 from .configuration_drbert_moe import DrBertMoEConfig
-from .deberta import ACT2FN, DebertaEmbeddings, DebertaEncoder
+from .deberta import ACT2FN, DebertaEmbeddings, DebertaEncoder, DisentangledSelfAttention
 from .hyper_connections import HyperConnection
 from .moe import MoEFeedForward, weighted_auxiliary_loss
 
@@ -52,6 +54,7 @@ def backbone_config(config: DrBertMoEConfig) -> SimpleNamespace:
         num_attention_heads=config.num_attention_heads,
         intermediate_size=config.intermediate_size,
         hidden_act=config.hidden_act,
+        ffn_type=getattr(config, "ffn_type", "standard"),
         hidden_dropout_prob=config.hidden_dropout_prob,
         attention_probs_dropout_prob=config.attention_probs_dropout_prob,
         max_position_embeddings=config.max_position_embeddings,
@@ -69,6 +72,7 @@ def backbone_config(config: DrBertMoEConfig) -> SimpleNamespace:
         attention_implementation=config.attention_implementation,
         gradient_checkpointing=False,  # gradient_checkpointing_enable() sets it on the encoder
         residual=getattr(config, "residual", "post_norm"),
+        residual_attention=getattr(config, "residual_attention", "none"),
         hyper_connections=SimpleNamespace(**config.hyper_connections),
         moe=SimpleNamespace(
             num_experts=moe["num_experts"],
@@ -111,14 +115,18 @@ class DrBertMoEPreTrainedModel(PreTrainedModel):
             init.ones_(module.weight)
             init.zeros_(module.bias)
         elif isinstance(module, MoEFeedForward):
-            init.normal_(module.w1, mean=0.0, std=std)
-            init.normal_(module.w2, mean=0.0, std=std)
-            init.zeros_(module.w1_bias)
-            init.zeros_(module.w2_bias)
+            for weight in (module.w1, module.w2, module.w3):  # w3: gated experts only
+                if weight is not None:
+                    init.normal_(weight, mean=0.0, std=std)
+            for bias in (module.w1_bias, module.w2_bias, module.w3_bias):
+                if bias is not None:
+                    init.zeros_(bias)
         elif isinstance(module, MaskedLMHead):
             init.zeros_(module.bias)
         elif isinstance(module, HyperConnection):
             pass  # its weights are set by its constructor (connections close to the identity)
+        elif isinstance(module, DisentangledSelfAttention) and module.residual_alpha is not None:
+            init.ones_(module.residual_alpha)  # residual attention learned: alpha_l = 1, i.e. RealFormer's sum
 
     @classmethod
     def from_pretrained(cls, *args, **kwargs):

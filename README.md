@@ -18,6 +18,23 @@ les hyper-connexions `hc` ([Hyper-Connections](https://arxiv.org/abs/2409.19606)
 ([mHC](https://arxiv.org/abs/2512.24880)), avec plusieurs flux résiduels (`mlm_prenorm.yaml`,
 `mlm_hc.yaml`, `mlm_mhc.yaml`).
 
+De même pour **`model.ffn_type`** : `standard` (le FFN de DeBERTa, par défaut), ou les FFN à porte
+`geglu` et `swiglu` ([GLU Variants](https://arxiv.org/abs/2002.05202) ; GeGLU est celui de
+[ModernBERT](https://arxiv.org/abs/2412.13663)), dans `mlm_geglu.yaml` et `mlm_swiglu.yaml`.
+
+Et pour **`model.residual_attention`** : `none` (l'attention de DeBERTa, par défaut), ou l'attention
+résiduelle de [RealFormer](https://arxiv.org/abs/2012.11747), où chaque couche ajoute à ses scores
+d'attention ceux de la couche précédente : `sum`, `mean` ou `learned` (`mlm_realformer.yaml`,
+`mlm_realformer_mean.yaml`, `mlm_realformer_learned.yaml`).
+
+Le **masquage** a plusieurs stratégies (`objective.masking.strategy`) : `standard` (par token ou par
+mot entier, par défaut), [PMI-Masking](https://arxiv.org/abs/2010.01825) (`pmi` : les collocations
+du corpus sont masquées d'un bloc), [Difference-Masking](https://arxiv.org/abs/2305.14577)
+(`difference` : les mots proches des mots les plus propres au domaine médical sont masqués plus
+souvent) et leur combinaison `domain_pmi` (`mlm_pmi.yaml`, `mlm_difference.yaml`,
+`mlm_domain_pmi.yaml`). Les trois dernières lisent une table construite au préalable par
+`python -m drbert.masking_vocab`.
+
 Deux options d'entraînement, désactivées par défaut : l'optimiseur **Muon**
 (`optimizer.name: muon`, `mlm_muon.yaml`) et la moyenne des derniers poids **LAWA**
 (`training.lawa.enabled: true`). En amont, deux commandes facultatives préparent les données : le
@@ -38,20 +55,23 @@ drbert/
   config.py                 schémas des configs (dataclasses), héritage YAML, surcharges
   tokenization/             entraînement du tokenizer (HF tokenizers), infos de vocabulaire
   data/                     lecture du corpus, dédoublonnage, réécriture par LLM, extraction PubMed,
-                            prétraitement binaire, dataset packé, masquage
-  model/deberta.py          encodeur DeBERTa-v2/v3 (identique à transformers.DebertaV2Model)
+                            prétraitement binaire, dataset packé, masquage (standard, PMI, Difference,
+                            domain_pmi), comptage des n-grammes et tables de masquage
+  model/deberta.py          encodeur DeBERTa-v2/v3 (identique à transformers.DebertaV2Model), FFN GeGLU / SwiGLU,
+                            attention résiduelle RealFormer
   model/moe.py              couche Mixture-of-Experts
   model/hyper_connections.py  hyper-connexions HC et mHC
   model/heads.py            têtes MLM (+EMD), RTD, BWR
   objectives/               MLM, RTD / RTD+BWR
   training/                 boucle DDP, optimiseurs (AdamW, Muon), schedulers, checkpoints, LAWA, logs
-  dedup.py  synthesize.py  pubmed.py  train_tokenizer.py  preprocess.py  pretrain.py  export_hf.py
-  env_check.py              (points d'entrée)
+  dedup.py  synthesize.py  pubmed.py  train_tokenizer.py  preprocess.py  masking_vocab.py  pretrain.py
+  export_hf.py  env_check.py  (points d'entrée)
 configs/  dedup/ synthetic/ tokenizer/ preprocess/ pretrain/ debug/
 slurm/    scripts Jean Zay (dédoublonnage, données synthétiques, tokenizer, prétraitement,
-          pré-entraînement, chaînage, smoke test)
-tests/    132 tests (équivalence avec transformers, MoE, hyper-connexions, Muon, LAWA, dédoublonnage,
-          données synthétiques, PubMed, runs complets, DDP, signaux)
+          tables de masquage, pré-entraînement, chaînage, smoke test)
+tests/    198 tests (équivalence avec transformers, MoE, hyper-connexions, GeGLU / SwiGLU, RealFormer, Muon,
+          LAWA, stratégies de masquage, dédoublonnage, données synthétiques, PubMed, runs complets, DDP,
+          signaux)
 ```
 
 ## Installation
@@ -308,6 +328,12 @@ sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_prenorm.yaml     # MLM en pr
 sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_hc.yaml          # MLM avec Hyper-Connections
 sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_mhc.yaml         # MLM avec mHC
 sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_muon.yaml        # MLM avec Muon au lieu d'AdamW
+sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_geglu.yaml       # MLM avec des FFN GeGLU
+sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_swiglu.yaml      # MLM avec des FFN SwiGLU
+sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_realformer.yaml  # MLM RealFormer (+ mlm_realformer_mean, _learned)
+
+sbatch slurm/jz_masking_vocab.slurm configs/pretrain/mlm_pmi.yaml     # PMI-Masking : 1) table de masquage (CPU)
+sbatch slurm/jz_pretrain.slurm configs/pretrain/mlm_pmi.yaml          #   2) MLM (de même mlm_difference, mlm_domain_pmi)
 ```
 
 N'importe quelle valeur se surcharge en fin de ligne :
@@ -339,8 +365,9 @@ sorties avec `transformers` et vérifie l'écart (~1e-6) :
 - pour le RTD, les embeddings GDES `E_G + E_Δ` sont fusionnés ;
 - `--part generator` exporte le générateur.
 
-**Modèles MoE, pre-norm ou à hyper-connexions.** `transformers` n'a pas de DeBERTa à experts, en
-pre-norm ou à hyper-connexions. Un tel modèle est donc exporté avec le code de ses classes
+**Modèles MoE, pre-norm, à hyper-connexions, à FFN à porte ou à attention résiduelle.** `transformers`
+n'a pas de DeBERTa à experts, en pre-norm, à hyper-connexions, à FFN GeGLU / SwiGLU ou à attention
+résiduelle (RealFormer). Un tel modèle est donc exporté avec le code de ses classes
 (`trust_remote_code`) : `configuration_drbert_moe.py`, `modeling_drbert_moe.py`, plus
 `deberta.py`, `moe.py` et `hyper_connections.py`, copiés du toolkit (les classes gardent le nom
 `DrBertMoE` même sans experts). Il se charge avec
@@ -371,7 +398,7 @@ encoders:
 
 - Le chemin entre dans le nom des runs : choisissez-le définitivement avant de lancer les runs.
   Écrivez-le en toutes lettres : un YAML ne remplace pas `$WORK`.
-- Un modèle exporté avec son code (MoE, pre-norm, HC, mHC) exécute ce code. DrBenchmark ne l'accepte que si `config.yaml` le nomme,
+- Un modèle exporté avec son code (MoE, pre-norm, HC, mHC, GeGLU, SwiGLU, RealFormer) exécute ce code. DrBenchmark ne l'accepte que si `config.yaml` le nomme,
   par le même chemin absolu, sans `/` final. Sinon, DrBenchmark refuse le modèle et affiche la
   ligne à ajouter :
 
@@ -402,8 +429,8 @@ Les options principales :
 | Section | Clés importantes |
 |---|---|
 | `data` | `train`/`valid` (préfixes, glob, `{path, repeat}` pour sur-échantillonner), `max_seq_length`, `num_workers` |
-| `model` | architecture DeBERTa (`hidden_size`, `num_hidden_layers`, `position_buckets`, `share_att_key`, `embedding_size`…), `attention_implementation: sdpa\|eager`, `gradient_checkpointing`, `moe.*`, `residual: post_norm\|pre_norm\|hc\|mhc`, `hyper_connections.*` (`rate`, `dynamic`, `gate_init`, `sinkhorn_iterations`, `scale_output_init`) |
-| `objective.masking` | `mask_prob`, `mask_token_prob`, `random_token_prob`, `whole_word` |
+| `model` | architecture DeBERTa (`hidden_size`, `num_hidden_layers`, `position_buckets`, `share_att_key`, `embedding_size`…), `attention_implementation: sdpa\|eager`, `gradient_checkpointing`, `moe.*`, `residual: post_norm\|pre_norm\|hc\|mhc`, `hyper_connections.*` (`rate`, `dynamic`, `gate_init`, `sinkhorn_iterations`, `scale_output_init`), `ffn_type: standard\|geglu\|swiglu`, `residual_attention: none\|sum\|mean\|learned` |
+| `objective.masking` | `strategy: standard\|pmi\|difference\|domain_pmi`, `mask_prob`, `mask_token_prob`, `random_token_prob`, `whole_word` ; fichiers `vocabulary_path`, `domain_frequencies`, `reference_frequencies`, `reference_data`, `max_tokens` ; `pmi.*`, `difference.*`, `domain_pmi.*` |
 | `objective.generator` | `mode: joint\|frozen`, `model` (surcharges : générateur = discriminateur + surcharges), `checkpoint` (mode frozen), `loss_weight`, `enhanced_mask_decoder` |
 | `objective.rtd` | `loss_weight` (50 DeBERTaV3, 1 ModernELECTRA), `embedding_sharing: gdes\|es\|copy\|none`, `head: debertav3\|electra\|modernelectra`, `temperature` / `temperature_schedule` |
 | `objective.bwr` | `loss_weight` (0.003), `min_width`/`max_width` (3/12), `transform`, `target_fraction`, `chunk_size` |
@@ -537,6 +564,256 @@ Les hyper-connexions sont dans `drbert/model/hyper_connections.py`.
     `model.gradient_checkpointing: true` si la mémoire manque.
 - Le décodeur EMD (`enhanced_mask_decoder`) n'existe qu'en `post_norm`.
 
+### FFN à porte : GeGLU et SwiGLU
+
+`model.ffn_type` choisit le FFN de chaque couche ([Shazeer 2020](https://arxiv.org/abs/2002.05202)) :
+- `standard` : `FFN(x) = act(x W1 + b1) W2 + b2`, avec `act = hidden_act`. C'est le FFN de DeBERTa et
+  CamemBERTaV2, la valeur par défaut, et le seul exporté en `deberta-v2` standard.
+- `geglu` : `FFN(x) = (GELU(x W + b) ⊙ (x V + c)) W2 + b2`, le FFN de
+  [ModernBERT](https://arxiv.org/abs/2412.13663). La GELU s'applique à la branche W ; la branche V
+  reste linéaire et multiplie le résultat terme à terme.
+- `swiglu` : la même formule avec `SiLU(x) = x·σ(x)` (Swish de β = 1) à la place de GELU, comme
+  dans LLaMA.
+
+Détails :
+- **Taille.** Un FFN à porte a trois matrices au lieu de deux. Pour garder le nombre de paramètres
+  et le calcul, l'article réduit `d_ff` d'un facteur 2/3 : 3072 → 2048 pour un modèle base.
+  `intermediate_size` est la largeur de chaque branche (W et V). Avec `ffn_type: geglu` seul, elle
+  reste à 3072 et le modèle passe de 110,6 à 139,0 M de paramètres. `mlm_geglu.yaml` et
+  `mlm_swiglu.yaml` mettent 2048 : 110,6 M, comme `mlm.yaml`.
+- **Partout dans l'encodeur.**
+  - Les experts MoE, partagés compris, ont le même FFN. Leur branche V s'appelle `w3`, à côté de
+    `w1` et `w2`, comme dans Mixtral.
+  - Le générateur RTD hérite de `ffn_type`, sauf surcharge dans `objective.generator.model`. Si vous
+    réduisez son `intermediate_size`, gardez le facteur 2/3.
+  - Les têtes (MLM, RTD, BWR) ne changent pas.
+- **Choix propres au toolkit :**
+  - Les biais sont gardés. L'article (comme T5) n'en met pas, et ModernBERT n'en a nulle part
+    (linéaires et LayerNorm). Ici, W, V et W2 ont un biais, comme le reste du modèle : seul le FFN
+    change par rapport à `mlm.yaml`.
+  - La GELU est l'exacte (erf), celle de `hidden_act: gelu`. `hidden_act` ne règle plus que les têtes.
+  - W (`intermediate.dense`) et V (`intermediate.up_proj`) sont deux matrices séparées : Muon
+    orthogonalise chacune. ModernBERT les fusionne en une matrice `[2·d_ff, d]`, que Muon
+    orthogonaliserait d'un bloc.
+  - L'initialisation est celle des autres matrices : loi normale d'écart-type `initializer_range`.
+- **Coût**, avec `intermediate_size: 2048` :
+  - mêmes paramètres et même calcul que `mlm.yaml` ;
+  - en mémoire, environ 3 % d'activations en plus pour la rétropropagation : +33 Mio par séquence de
+    512 tokens en bf16 (mesuré sur CPU), soit ~2 Go avec un micro-batch de 64.
+- **Résultats de l'article** (T5-base, 524k pas sur C4).
+  - Log-perplexité : 1,633 pour GeGLU et 1,636 pour SwiGLU, contre 1,677 avec le FFN ReLU et 1,679
+    avec GELU.
+  - En fine-tuning, par rapport au FFN ReLU : +0,3 (GeGLU) et +0,6 (SwiGLU) point en moyenne sur
+    GLUE, +1,2 et +1,8 point sur SuperGLUE. L'auteur juge ces résultats bruités, avec un seul run par
+    modèle.
+- **Avec les autres options.** `ffn_type` ne change que l'intérieur du FFN, alors que `residual`
+  (pre-norm, HC, mHC) et `moe` changent ce qui l'entoure : toutes ces options se combinent. Avec HC
+  et mHC, `scale_output_init` ne multiplie par √n que W2, la seule matrice du FFN qui écrit dans
+  les flux. Pour HC + GeGLU par exemple, créez une config qui hérite de `mlm_hc.yaml` :
+
+  ```yaml
+  inherit: mlm_hc.yaml
+
+  run_name: drbertv2-base-mlm-hc-geglu
+  output_dir: $SCRATCH/drbertv2/runs/base-mlm-hc-geglu
+
+  model:
+    ffn_type: geglu
+    intermediate_size: 2048
+  ```
+- **Compatibilité.** Une config sans `ffn_type` donne le FFN `standard`, avec les mêmes noms de
+  paramètres : les checkpoints existants reprennent et s'exportent comme avant.
+- **Export** avec le code des classes (`trust_remote_code`, voir l'étape 4) : `ffn_type` est écrit
+  dans `config.json`. Pour DrBenchmark, ajoutez le modèle à `trust_remote_code`.
+
+### Attention résiduelle : RealFormer
+
+`model.residual_attention` ajoute aux scores d'attention de chaque couche ceux de la couche
+précédente ([He et al. 2021](https://arxiv.org/abs/2012.11747)). La couche l calcule `softmax(R_l)`
+au lieu de `softmax(S_l)`. `S_l` sont ses scores avant le softmax, par tête : pour DeBERTa,
+`(q·kᵀ + c2p + p2c) / √(3d)`.
+
+| `residual_attention` | `R_l` | |
+|---|---|---|
+| `none` | `S_l` | l'attention de DeBERTa (par défaut) |
+| `sum` | `S_l + R_(l-1)` | RealFormer |
+| `mean` | `(S_l + (l-1)·R_(l-1)) / l` | moyenne cumulative de `S_1 … S_l` |
+| `learned` | `S_l + α_l·R_(l-1)` | un coefficient appris par couche |
+
+Détails :
+- **D'une couche à l'autre.** Comme dans le code officiel, `R_l` passe à la couche suivante sans le
+  masque de padding : chaque couche applique le sien. La première couche n'a pas de scores
+  précédents (`R_1 = S_1`), et la dernière ne transmet rien.
+- **Dans l'article :**
+  - `sum` pour BERT Small, Base et Large, et `mean` pour le modèle de 36 couches, la somme
+    grandissant avec la profondeur. Le code officiel conseille `mean` au-delà de 30 couches.
+  - Aucun paramètre ni hyper-paramètre en plus : RealFormer reprend les réglages du BERT post-LN.
+- **`learned`** n'est pas dans l'article : c'est une option du toolkit. `α_l` vaut 1 au départ,
+  c'est-à-dire `sum`, et n'existe qu'à partir de la deuxième couche. Il reste sur AdamW, sans weight
+  decay, y compris avec Muon.
+- **Enhanced Mask Decoder.** L'EMD rejoue deux fois la dernière couche, chaque fois avec les scores
+  de la couche L-1, comme la dernière couche de l'encodeur.
+- **Précision.**
+  - Les scores `R_l` sont calculés et transmis en float32.
+  - Avec `attention_implementation: sdpa`, le noyau fusionné reçoit les scores des couches
+    précédentes comme masque additif, en bf16. Ce masque est décalé de son maximum sur chaque ligne,
+    ce qui ne change pas le softmax : les plus grands scores gardent leur précision, quelle que soit
+    leur taille. Mesuré pour des scores accumulés autour de 300 : 0,4 % d'erreur relative, celle du
+    bf16, au lieu de 39 % sans ce décalage.
+- **Coût** (modèle base, 512 tokens, bf16), mesuré sur Mac (MPS) et à confirmer sur H100 :
+  - Temps : +6 à 7 % par pas. Chaque couche refait un q·kᵀ pour transmettre `R_l`, et des
+    opérations en float32 sur des tenseurs [B, H, L, L]. Les configs prévoient un job de plus que
+    `mlm.yaml` dans `jz_chain.sh` (6 au lieu de 5).
+  - Mémoire de `sum` et `mean` : +17 Mio par séquence, ~1 Go au micro-batch 64. S'y ajoutent,
+    pendant chaque couche, des tenseurs temporaires de 12 Mio par séquence (0,8 Go au micro-batch 64).
+  - Mémoire de `learned` : +149 Mio par séquence, ~10 Go au micro-batch 64, car le gradient de `α_l`
+    garde `R_(l-1)` en float32.
+  - Avec `gradient_checkpointing: true`, chaque couche garde les `R` qu'elle reçoit, dans les trois
+    modes : +132 Mio par séquence.
+  - Regardez `max_mem_gb` et `tokens_per_sec` dans le premier job.
+- **Résultats de l'article** (BERT, Wikipedia + BookCorpus, 1M pas, batch 512) :
+  - Précision MLM : 70,42 contre 70,20 pour le post-LN (Base), 73,94 contre 73,64 (Large), 74,76
+    contre 73,72 (xLarge, 36 couches, `mean`).
+  - BERT-Large : GLUE 84,53 contre 84,01 ; F1 SQuAD v1.1 91,93 contre 91,68, v2.0 82,93 contre
+    82,51.
+  - RealFormer entraîné 500k pas dépasse sur GLUE (84,34) le post-LN entraîné 1M pas (84,01).
+  - Avec un lr doublé (2e-4), le post-LN diverge, alors que RealFormer progresse (73,94 → 74,31).
+  - Ses attentions sont plus parcimonieuses dans les dernières couches, et plus proches d'une couche
+    à l'autre.
+- **Avec les autres options.** RealFormer ne change que les scores d'attention : il se combine avec
+  `residual` (pre-norm, HC, mHC), `ffn_type`, `moe` et l'EMD. Le générateur RTD en hérite, sauf
+  surcharge dans `objective.generator.model`. L'article ne l'a testé qu'en post-norm, le pre-norm y
+  étant moins bon que le post-norm.
+- **Compatibilité.** Une config sans `residual_attention` donne `none` : les checkpoints existants
+  reprennent et s'exportent comme avant. `sum` et `mean` n'ajoutent aucun paramètre.
+- **Export** avec le code des classes (`trust_remote_code`, voir l'étape 4) : `residual_attention`
+  est écrit dans `config.json`, et les `α_l` sont dans les poids. Pour DrBenchmark, ajoutez le
+  modèle à `trust_remote_code`.
+
+### Stratégies de masquage : PMI, Difference, Domain-aware PMI
+
+`objective.masking.strategy` choisit les unités masquées et la façon de les tirer. `mask_prob`,
+`mask_token_prob` et `random_token_prob` gardent leur rôle.
+
+| `strategy` | Unités | Tirage |
+|---|---|---|
+| `standard` | tokens, ou mots avec `whole_word: true` | chacun avec la probabilité `mask_prob` (par défaut, comme avant) |
+| `pmi` | collocations de la table (2 à 5 mots), et chaque autre mot entier | uniforme, jusqu'à `mask_prob` des tokens |
+| `difference` | mots entiers | sans remise, en proportion du poids du mot (proximité des ancres) ; `random_ratio` du budget tiré uniformément (0 par défaut) |
+| `domain_pmi` | collocations cohésives et médicales, et chaque autre mot entier | en proportion du poids, sauf `random_ratio` du budget tiré uniformément |
+
+Mise en route : la table se construit une fois, sur un nœud CPU, à partir de la config de
+pré-entraînement elle-même, puis l'entraînement la lit.
+
+```bash
+sbatch slurm/jz_masking_vocab.slurm configs/pretrain/mlm_domain_pmi.yaml
+bash slurm/jz_chain.sh 5 slurm/jz_pretrain.slurm configs/pretrain/mlm_domain_pmi.yaml
+```
+
+Les fichiers, tous écrits par `drbert.masking_vocab` :
+- `domain_frequencies` : les comptes des n-grammes du corpus médical. Il s'agit de `data.train`, ou de
+  `domain_data` si cette clé est donnée.
+- `reference_frequencies` : les comptes d'un corpus généraliste, pour `difference` et `domain_pmi`.
+  Ce corpus est donné par `reference_data` et prétraité avec le **même tokenizer** :
+  `sbatch slurm/jz_preprocess.slurm configs/preprocess/corpus.yaml 1 output_prefix=$SCRATCH/drbertv2/data/general/train valid_every=0 'corpus.files=[...]'`.
+  Le `1` (un seul shard) est obligatoire avant les surcharges. Sans `output_prefix`, le job écrirait
+  dans le préfixe du corpus médical.
+  Il peut aussi s'agir d'un fichier de fréquences de mots, une ligne `mot<TAB>compte` en `.tsv` ou
+  `{mot: compte}` en `.json`. Les entrées de plus d'un mot y sont ignorées.
+- `vocabulary_path` : la table lue par l'entraînement. Un listing `.tsv` lisible l'accompagne : les
+  n-grammes avec leurs comptes, leur PMI et leur score de domaine, ou les mots avec leur TF-ICF et
+  leur similarité, ancres marquées.
+
+Les comptes existants sont réutilisés : construire `pmi`, puis `difference`, puis `domain_pmi` ne
+compte le corpus qu'une fois. Ils couvrent les besoins des trois stratégies de la config (n-grammes
+jusqu'à `max_ngram`, vus au moins `min_frequency` fois).
+
+Détails :
+- **Mots.** Un mot est un mot de la pré-tokenisation : tout token qui n'en continue pas un autre
+  (`##` en WordPiece) ouvre un mot. Le tokenizer du toolkit sépare les élisions et la ponctuation :
+  « l'insuffisance - » fait trois mots, `l'`, `insuffisance` et `-`. Un n-gramme ne traverse ni un
+  token spécial (`[SEP]` entre documents), ni un début de document, ni un saut de ligne ou une
+  tabulation.
+- **Clés.** Un n-gramme est identifié par une clé de 62 bits : deux hachages polynomiaux de ses
+  tokens, en int64 sans dépassement. Deux n-grammes distincts partagent une clé avec une probabilité
+  d'environ 2⁻⁶². Le même code tourne sur GPU pendant l'entraînement et sur CPU pour le comptage.
+  La table est cherchée par dichotomie (`searchsorted`).
+- **Comptage.** Il est exact et procède longueur par longueur. Un n-gramme n'est compté que si ses
+  deux (n-1)-grammes ont atteint `min_frequency` : c'est l'élagage a priori des itemsets fréquents.
+  - Mesuré à environ 11 M tokens/s par longueur sur 8 cœurs de Mac, soit ~8 min par milliard de
+    tokens pour 5 longueurs, à confirmer sur Jean Zay.
+  - Les sources `{path, repeat}` comptent `repeat` fois.
+  - `max_tokens` limite le nombre de tokens comptés, avec la même part de chaque source.
+- **PMI_n** ([Levine et al. 2021](https://arxiv.org/abs/2010.01825)) :
+  - `log p(w1…wn) − max_σ Σ_(s∈σ) log p(s)`, sur les segmentations σ en au moins deux morceaux
+    contigus ;
+  - `p` est le compte divisé par le nombre de n-grammes de cette longueur ;
+  - calcul par programmation dynamique sur les préfixes et suffixes, vérifié contre l'énumération
+    des segmentations.
+
+  La PMI naïve, `log p / Π p(wi)`, est écartée par l'article : « Kuala Lumpur is » y obtient un
+  score élevé grâce à « Kuala Lumpur » seul.
+- **Vocabulaire `pmi`.** Il garde les n-grammes de `min_ngram` à `max_ngram` mots vus au moins
+  `min_frequency` fois, classés par rang centile de leur PMI_n au sein de leur longueur. Les
+  `vocabulary_size` premiers sont gardés, donc la même part de chaque longueur. L'article classe
+  chaque longueur à part puis « intègre » les classements, sans dire comment.
+- **Unités** (règles de l'article) :
+  - un n-gramme contenu dans un plus long ne compte pas : le plus long l'emporte ;
+  - quand deux n-grammes se chevauchent, l'un des deux est choisi au hasard ;
+  - les autres mots sont des unités entières (whole-word masking).
+
+  Les unités sont tirées jusqu'à `mask_prob` des tokens non spéciaux. L'unité qui franchit le budget
+  est gardée avec la probabilité qui rend le budget exact en moyenne. [MASK] / aléatoire / inchangé
+  se décide par unité, comme dans l'article.
+- **`difference`** ([Wilf et al. 2023](https://arxiv.org/abs/2305.14577)) :
+  - Les ancres sont les `num_anchors` mots au plus fort TF-ICF, c'est-à-dire au plus fort rapport
+    fréquence médicale / fréquence généraliste (lissé, voir `domain_pmi`).
+  - Chaque mot est plongé seul par un encodeur figé (`embedding_model`), en moyennant ses états
+    cachés. Le code officiel plonge lui aussi chaque mot isolé avec un BERT figé, mais prend la
+    sortie du pooler.
+  - Le poids d'un mot est le rang centile de son cosinus avec l'ancre la plus proche. L'article
+    montre que l'ancre la plus proche fait mieux que le centroïde.
+  - Les mots sont tirés sans remise en proportion de ce poids (Efraimidis-Spirakis).
+  - Seuls les `embedded_words` mots les plus fréquents sont plongés. Les autres, comme les mots
+    absents de la table, ont le poids médian 0,5.
+  - Avec `use_semantic_anchors: false`, le poids est le rang du TF-ICF du mot lui-même, sans
+    encodeur.
+  - Écarts avec l'article :
+    - on pré-entraîne depuis zéro, d'où l'encodeur externe (par exemple DrBERT-7GB), là où
+      l'article poursuit le pré-entraînement de RoBERTa ;
+    - les poids sont des rangs plutôt que les cosinus bruts, très resserrés ;
+    - le masquage est dynamique avec 80/10/10, au lieu d'un masquage statique à 25 % ;
+    - 20 ancres étaient le meilleur choix sur les deux tâches de l'article.
+- **`domain_pmi`** combine les deux :
+  - `S_PMI(g) = PMI_n(g)` et `S_domain(g) = log((P_med(g) + ε) / (P_general(g) + ε))`.
+  - `P` est la fréquence relative de g parmi les n-grammes de sa longueur. ε correspond à une
+    occurrence dans le corpus généraliste.
+  - Chaque score est ramené à son rang centile `Ŝ` au sein de la longueur, puis
+    `S = (pmi_weight·Ŝ_PMI + domain_weight·Ŝ_domain) / (pmi_weight + domain_weight)`.
+  - Les `vocabulary_size` n-grammes de plus fort `S` sont des unités, de poids `S`.
+  - Un mot seul a pour poids `S` avec `Ŝ_PMI = 0,5`, faute de cohésion à mesurer.
+  - Les unités sont tirées en proportion de leur poids, puis `random_ratio` du budget est tiré
+    uniformément parmi les unités restantes, pour ne pas négliger les mots généralistes, la syntaxe
+    ou les négations.
+  - Avec un fichier de fréquences de mots en référence, le score de domaine d'un n-gramme est la
+    moyenne de ceux de ses mots.
+- **Contrôles.** À la construction, le journal donne la part des tokens dans des unités de
+  plusieurs mots ; l'article couvre environ la moitié des tokens. Il donne aussi les quartiles des
+  poids et les ancres. Au lancement, l'entraînement refuse une table construite pour une autre
+  stratégie, d'autres réglages ou un autre tokenizer. `mask_prob`, `random_ratio` et 80/10/10 se
+  changent sans reconstruire la table.
+- **Coût.** Le masqueur prend 3 à 7 ms par batch de 64 × 512 sur Mac (MPS), y compris avec une
+  table de 1,8 M d'entrées : c'est négligeable devant un pas. La table occupe 13 octets par entrée
+  sur chaque GPU, soit ~10 Mo pour 800K n-grammes.
+- **Résultats des articles :**
+  - PMI-Masking (BERT-base, 1M pas) : F1 SQuAD2 81,4 contre 79,6 pour le masquage par token et 80,3
+    par spans aléatoires. RACE 70,1 contre 67,8, GLUE 84,1 contre 83,1. Il atteint en 600K pas le
+    score des spans aléatoires à 1M pas.
+  - Difference-Masking : ACL-ARC 74,04 contre 63,74 pour le masquage par token et 71,94 pour la
+    meilleure autre méthode (Salient Span). ChemProt 83,94 contre 82,82 et 83,53 (AttnMask).
+- **Compatibilité.** Une config sans `strategy` donne `standard`, identique bit à bit à l'ancien
+  masquage. Les stratégies servent au MLM comme au générateur RTD.
+
 ### Muon et LAWA
 
 **Muon** ([Liu et al. 2025](https://arxiv.org/abs/2502.16982)), `optimizer.name: muon`, dans
@@ -585,7 +862,7 @@ Les hyper-connexions sont dans `drbert/model/hyper_connections.py`.
 ## Tests
 
 ```bash
-python -m pytest tests -q        # 132 tests, quelques minutes sur CPU
+python -m pytest tests -q        # 198 tests, quelques minutes sur CPU
 ```
 
 Couverture :
@@ -593,7 +870,19 @@ Couverture :
 - MoE comparé à une référence naïve ;
 - hyper-connexions : égalité avec le pre-norm à l'initialisation, Sinkhorn, gradients de tous
   les poids, séparation des flux, checkpointing, bf16, weight decay ;
+- FFN GeGLU et SwiGLU : formule de l'article, paramètres à 2/3 de `d_ff`, experts MoE comparés à
+  une référence naïve, répartition Muon / AdamW ; avec HC et mHC, égalité avec le pre-norm à
+  l'initialisation et mise à l'échelle de W2 seule ;
+- RealFormer : formule de chaque mode couche par couche (post-norm, pre-norm, HC, mHC ; eager et
+  sdpa), scores transmis à l'EMD, gradients égaux en eager, en sdpa et avec checkpointing, précision
+  bf16 des scores accumulés, `α_l` sur AdamW sans weight decay ;
 - tokenizer, prétraitement, permutation, sampler distribué, masquage, fenêtres BWR ;
+- stratégies de masquage : comptes de n-grammes comparés à un comptage naïf (plusieurs blocs, facteur
+  `repeat`), PMI_n comparé à l'énumération de toutes les segmentations, rangs centiles, tables et
+  listings des trois stratégies, comptes réutilisés, fichier de fréquences en référence, ancres
+  sémantiques avec un petit BERT aléatoire, refus d'une table construite pour d'autres réglages ou
+  un autre tokenizer, unités masquées en entier dans le budget (80/10/10 par unité), règles
+  d'imbrication et de chevauchement, tirage pondéré ;
 - dédoublonnage : estimation de la similarité par MinHash, union-find comparé à une référence,
   doublons exacts, quasi-doublons et gabarits, formats txt (ligne, paragraphe, fichier), gz,
   jsonl et parquet, résultat identique avec 1 et 2 processus ;
@@ -606,7 +895,8 @@ Couverture :
   shards déterministes, reprise après un job tué, refus de réglages différents, backend
   transformers avec un petit Llama aléatoire ; extraction PubMed (anglais, français, filtres) ;
 - runs complets MLM / RTD (gdes, es, none) / RTD+BWR avec générateur gelé / MoE / MLM pre-norm,
-  HC et mHC ;
+  HC et mHC / MLM GeGLU / RTD SwiGLU avec MoE / MLM RealFormer `sum` avec EMD / RTD RealFormer
+  `learned` / MLM `pmi` / RTD `domain_pmi` / MLM `difference` ;
 - reprise, export HF, DDP à 2 processus, arrêt par `SIGUSR1`.
 
 Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premier run sur H100
@@ -624,10 +914,30 @@ Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premi
   générateur RTD de CamemBERTaV2 n'est pas documentée publiquement ; `rtd.yaml` suit DeBERTaV3
   (même largeur, moitié de la profondeur).
 - **ModernELECTRA** utilise StableAdamW sans écrêtage. Ici c'est AdamW avec écrêtage à 1.0.
-- **Export HF des modèles MoE, pre-norm, HC et mHC** : testé avec transformers 4.57. Le code
-  exporté vise aussi transformers 5, sans y avoir été exécuté pour pre-norm, HC et mHC.
+- **Export HF des modèles MoE, pre-norm, HC, mHC, GeGLU, SwiGLU et RealFormer** : testé avec
+  transformers 4.57. Le code exporté vise aussi transformers 5, sans y avoir été exécuté pour
+  pre-norm, HC, mHC, GeGLU, SwiGLU et RealFormer.
 - **HC et mHC** : les deux articles les évaluent sur des modèles génératifs (OLMo pour HC, un MoE
   de 27B pour mHC), pas sur un encodeur MLM. Leur gain ici est à mesurer sur DrBenchmark.
+- **GeGLU et SwiGLU** : l'article les évalue sur T5 (encodeur-décodeur, sans biais, pré-entraîné
+  sans dropout), et ModernBERT combine GeGLU avec d'autres changements (pre-norm, RoPE, aucun biais).
+  Leur effet sur un encodeur DeBERTa post-norm, avec le dropout de 0,1 de `mlm.yaml`, est à mesurer
+  sur DrBenchmark : comparez `mlm_geglu.yaml` et `mlm_swiglu.yaml` à `mlm.yaml`.
+- **RealFormer** : l'article l'évalue sur BERT (post-LN, MLM + NSP), dont les scores n'ont que le
+  terme q·kᵀ. Ici les scores accumulés incluent aussi les termes de position relative c2p et p2c de
+  DeBERTa. `learned` n'est pas évalué dans l'article. Le coût sur H100 n'a pas été mesuré. Tout cela
+  est à mesurer : comparez les trois configs `mlm_realformer*.yaml` à `mlm.yaml` sur DrBenchmark.
+- **Stratégies de masquage** :
+  - PMI-Masking a été évalué sur BERT anglais (Wikipedia + BookCorpus), et Difference-Masking en
+    pré-entraînement continu de RoBERTa sur de petits corpus de tâche. `domain_pmi` n'est dans
+    aucun article. Les trois sont à mesurer sur DrBenchmark contre `mlm.yaml` (au même `mask_prob`).
+  - Le comptage n'a tourné que sur le corpus jouet et un flux synthétique de 20 M tokens. Il garde
+    40 octets par n-gramme candidat distinct de la longueur en cours, deux à trois fois plus pendant
+    les fusions : des dizaines de Go pour quelques milliards de tokens. Regardez la mémoire du premier
+    job ; `max_tokens` limite le comptage.
+  - Les ancres sémantiques viennent d'un encodeur externe figé (DrBERT-7GB par exemple), choix
+    imposé par un pré-entraînement depuis zéro. L'article utilise le BERT du pré-entraînement
+    continu.
 - **vLLM** n'est pas installé dans l'environnement de test : la réécriture a été exécutée avec un
   faux LLM et avec transformers, pas avec vLLM. Les prompts n'ont été essayés sur aucun vrai LLM :
   relisez `examples-<shard>.md` après le premier lot.

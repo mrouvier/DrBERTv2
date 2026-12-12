@@ -206,6 +206,88 @@ def test_mlm_pre_norm_and_hyper_connections(workdir, tokenizer_dir, data_prefix,
     assert [name for name, p in model.named_parameters() if p.grad is None] == []
 
 
+@pytest.mark.parametrize("ffn_type,objective_type", [("geglu", "mlm"), ("swiglu", "rtd")])
+def test_gated_ffn_runs_and_exports(workdir, tokenizer_dir, data_prefix, ffn_type, objective_type):
+    """GeGLU / SwiGLU (model.ffn_type), dense and MoE layers; the joint RTD generator inherits the FFN."""
+    objective = {"type": objective_type, "masking": {"mask_prob": 0.3}}
+    if objective_type == "rtd":
+        objective["generator"] = {"model": {"num_hidden_layers": 1}}
+    model = tiny_model(ffn_type=ffn_type, intermediate_size=96,
+                       moe={"enabled": objective_type == "rtd", "num_experts": 4, "top_k": 2, "num_shared_experts": 1})
+    run = _run(pretrain_config(workdir / "runs" / f"{objective_type}-{ffn_type}", tokenizer_dir, data_prefix, objective,
+                               model, max_steps=40, eval_every=20, save_every=40))
+    train, _ = _train_logs(run)
+    loss = "mlm_loss" if objective_type == "mlm" else "gen_loss"
+    assert train[-1][loss] < train[0][loss] - 0.3
+    from drbert.export import MOE_CODE_FILES, export_to_hf
+
+    # Exported with the code of its classes; the export compares the outputs, also once reloaded from the directory
+    out = export_to_hf(run, workdir / "hf" / f"{objective_type}-{ffn_type}")
+    assert all((out / name).is_file() for name in MOE_CODE_FILES)
+    config = json.loads((out / "config.json").read_text())
+    assert config["ffn_type"] == ffn_type and config["intermediate_size"] == 96
+    assert config["moe"]["layers"] == ([1] if objective_type == "rtd" else [])
+    if objective_type == "rtd":
+        generator = export_to_hf(run, workdir / "hf" / f"{objective_type}-{ffn_type}-gen", part="generator")
+        assert json.loads((generator / "config.json").read_text())["ffn_type"] == ffn_type
+
+    from transformers import AutoModelForTokenClassification, AutoTokenizer
+
+    enc = AutoTokenizer.from_pretrained(out)(["Le patient présente une fièvre.", "Bilan normal."], padding=True,
+                                             return_tensors="pt")
+    # As DrBenchmark fine-tunes it: only the head of the task is new, and every weight learns
+    model, loading = AutoModelForTokenClassification.from_pretrained(out, trust_remote_code=True, num_labels=3,
+                                                                     output_loading_info=True)
+    assert sorted(loading["missing_keys"]) == ["classifier.bias", "classifier.weight"]
+    layer = model.deberta.encoder.layer[0]
+    assert layer.intermediate.up_proj is not None and layer.intermediate.up_proj.weight.shape == (96, 64)
+    model.train()
+    model(**enc, labels=torch.zeros_like(enc["input_ids"])).loss.backward()
+    assert [name for name, p in model.named_parameters() if p.grad is None] == []
+
+
+@pytest.mark.parametrize("mode,objective_type", [("sum", "mlm"), ("learned", "rtd")])
+def test_residual_attention_runs_and_exports(workdir, tokenizer_dir, data_prefix, mode, objective_type):
+    """RealFormer (model.residual_attention): MLM with the Enhanced Mask Decoder, RTD whose generator inherits it."""
+    objective = {"type": objective_type, "masking": {"mask_prob": 0.3}}
+    if objective_type == "mlm":
+        objective["mlm"] = {"enhanced_mask_decoder": True}
+    else:
+        objective["generator"] = {"model": {"num_hidden_layers": 1}}
+    model = tiny_model(residual_attention=mode, num_hidden_layers=3)
+    run = _run(pretrain_config(workdir / "runs" / f"{objective_type}-{mode}", tokenizer_dir, data_prefix, objective,
+                               model, max_steps=40, eval_every=20, save_every=40))
+    train, _ = _train_logs(run)
+    loss = "mlm_loss" if objective_type == "mlm" else "gen_loss"
+    assert train[-1][loss] < train[0][loss] - 0.3
+    from drbert.export import MOE_CODE_FILES, export_to_hf
+
+    # Exported with the code of its classes; the export compares the outputs, also once reloaded from the directory
+    out = export_to_hf(run, workdir / "hf" / f"{objective_type}-{mode}")
+    assert all((out / name).is_file() for name in MOE_CODE_FILES)
+    assert json.loads((out / "config.json").read_text())["residual_attention"] == mode
+    if objective_type == "rtd":
+        generator = export_to_hf(run, workdir / "hf" / f"{objective_type}-{mode}-gen", part="generator")
+        assert json.loads((generator / "config.json").read_text())["residual_attention"] == mode
+
+    from transformers import AutoModelForTokenClassification, AutoTokenizer
+
+    enc = AutoTokenizer.from_pretrained(out)(["Le patient présente une fièvre.", "Bilan normal."], padding=True,
+                                             return_tensors="pt")
+    # As DrBenchmark fine-tunes it: only the head of the task is new, and every weight learns
+    model, loading = AutoModelForTokenClassification.from_pretrained(out, trust_remote_code=True, num_labels=3,
+                                                                     output_loading_info=True)
+    assert sorted(loading["missing_keys"]) == ["classifier.bias", "classifier.weight"]
+    alphas = [layer.attention.self.residual_alpha for layer in model.deberta.encoder.layer]
+    if mode == "learned":  # the pre-trained alpha_l, not the initial 1
+        assert alphas[0] is None and all(a is not None and a.item() != 1.0 for a in alphas[1:])
+    else:
+        assert all(a is None for a in alphas)
+    model.train()
+    model(**enc, labels=torch.zeros_like(enc["input_ids"])).loss.backward()
+    assert [name for name, p in model.named_parameters() if p.grad is None] == []
+
+
 def test_ddp_two_processes(workdir, tokenizer_dir, data_prefix):
     """torchrun with 2 CPU processes (gloo): RTD+BWR with MoE, parameters must stay synchronised."""
     objective = {"type": "rtd_bwr", "generator": {"model": {"num_hidden_layers": 1}}}

@@ -6,10 +6,10 @@ names of ``transformers.DebertaV2Model``). Parts:
 * ``discriminator`` : RTD / RTD+BWR run -> DebertaV2Model (GDES / ES embeddings merged)
 * ``generator``     : RTD / RTD+BWR run -> DebertaV2ForMaskedLM
 
-transformers has no DeBERTa with Mixture-of-Experts layers, pre-norm or hyper-connections: those models
-are exported with the code of their classes (``trust_remote_code``, see model/modeling_drbert_moe.py),
-as DrBertMoEForMaskedLM or DrBertMoEModel, which AutoModelForTokenClassification /
-ForSequenceClassification also load.
+transformers has no DeBERTa with Mixture-of-Experts layers, pre-norm, hyper-connections, gated FFN
+(GeGLU, SwiGLU) or residual attention (RealFormer): those models are exported with the code of their
+classes (``trust_remote_code``, see model/modeling_drbert_moe.py), as DrBertMoEForMaskedLM or
+DrBertMoEModel, which AutoModelForTokenClassification / ForSequenceClassification also load.
 """
 from __future__ import annotations
 
@@ -33,8 +33,8 @@ log = get_logger()
 
 HF_ACT = {"gelu": "gelu", "gelu_tanh": "gelu_pytorch_tanh", "gelu_new": "gelu_pytorch_tanh", "relu": "relu", "silu": "silu"}
 
-# The code shipped with a model exported with its code (MoE, pre-norm, hyper-connections), and the
-# classes that its config.json names
+# The code shipped with a model exported with its code (MoE, pre-norm, hyper-connections, gated FFN,
+# residual attention), and the classes that its config.json names
 MOE_CODE_DIR = Path(__file__).resolve().parent / "model"
 MOE_CODE_FILES = ("configuration_drbert_moe.py", "modeling_drbert_moe.py", "deberta.py", "moe.py", "hyper_connections.py")
 MOE_AUTO_MAP = {
@@ -121,8 +121,10 @@ def extract_part(checkpoint, part: str = "auto", average: Optional[str] = None, 
 
 
 def needs_custom_code(model_cfg: ModelConfig) -> bool:
-    """transformers' DebertaV2Model computes the dense post-norm encoder only."""
-    return model_cfg.moe.enabled or model_cfg.residual != "post_norm"
+    """transformers' DebertaV2Model computes the dense post-norm encoder with the standard FFN and the
+    attention of DeBERTa only."""
+    return (model_cfg.moe.enabled or model_cfg.residual != "post_norm" or model_cfg.ffn_type != "standard"
+            or model_cfg.residual_attention != "none")
 
 
 def to_moe_config(model_cfg: ModelConfig):
@@ -138,6 +140,7 @@ def to_moe_config(model_cfg: ModelConfig):
         num_attention_heads=model_cfg.num_attention_heads,
         intermediate_size=model_cfg.intermediate_size,
         hidden_act=model_cfg.hidden_act,
+        ffn_type=model_cfg.ffn_type,
         hidden_dropout_prob=model_cfg.hidden_dropout_prob,
         attention_probs_dropout_prob=model_cfg.attention_probs_dropout_prob,
         max_position_embeddings=model_cfg.max_position_embeddings,
@@ -152,6 +155,7 @@ def to_moe_config(model_cfg: ModelConfig):
         initializer_range=model_cfg.initializer_range,
         attention_implementation=model_cfg.attention_implementation,
         residual=model_cfg.residual,
+        residual_attention=model_cfg.residual_attention,
         hyper_connections=dataclasses.asdict(model_cfg.hyper_connections),
         moe={
             "num_experts": moe.num_experts,

@@ -11,6 +11,9 @@ Two implementations sharing the same parameters:
 
 Auxiliary losses: Switch load-balancing loss and ST-MoE router z-loss.
 
+An expert is an FFN: act(x w1 + b1) w2 + b2, or gated (``gated``, model.ffn_type geglu / swiglu)
+(act(x w1 + b1) * (x w3 + b3)) w2 + b2, with the names of Mixtral (w1 activated, w3 linear).
+
 Shipped with the exported MoE models (see deberta.py): it only imports torch.
 """
 from __future__ import annotations
@@ -46,6 +49,7 @@ class MoEFeedForward(nn.Module):
         router_jitter: float = 0.0,
         num_shared_experts: int = 0,
         initializer_range: float = 0.02,
+        gated: bool = False,
     ):
         super().__init__()
         self.num_experts = num_experts
@@ -61,24 +65,34 @@ class MoEFeedForward(nn.Module):
         self.w1_bias = nn.Parameter(torch.zeros(num_experts, intermediate_size))
         self.w2 = nn.Parameter(torch.empty(num_experts, intermediate_size, hidden_size))
         self.w2_bias = nn.Parameter(torch.zeros(num_experts, hidden_size))
+        if gated:  # linear branch of the gated experts
+            self.w3 = nn.Parameter(torch.empty(num_experts, hidden_size, intermediate_size))
+            self.w3_bias = nn.Parameter(torch.zeros(num_experts, intermediate_size))
+        else:
+            self.w3 = self.w3_bias = None
         if num_shared_experts > 0:
             self.shared_in = nn.Linear(hidden_size, intermediate_size * num_shared_experts)
+            self.shared_up = nn.Linear(hidden_size, intermediate_size * num_shared_experts) if gated else None
             self.shared_out = nn.Linear(intermediate_size * num_shared_experts, hidden_size)
         else:
-            self.shared_in = self.shared_out = None
+            self.shared_in = self.shared_up = self.shared_out = None
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
         std = self.initializer_range
-        nn.init.normal_(self.w1, std=std)
-        nn.init.normal_(self.w2, std=std)
-        nn.init.zeros_(self.w1_bias)
-        nn.init.zeros_(self.w2_bias)
+        for weight in (self.w1, self.w2, self.w3):
+            if weight is not None:
+                nn.init.normal_(weight, std=std)
+        for bias in (self.w1_bias, self.w2_bias, self.w3_bias):
+            if bias is not None:
+                nn.init.zeros_(bias)
         nn.init.normal_(self.router.weight, std=std)
 
     # ------------------------------------------------------------------ dispatch
     def _expert(self, x: torch.Tensor, e: int) -> torch.Tensor:
         h = self.act(torch.addmm(self.w1_bias[e], x, self.w1[e]))
+        if self.w3 is not None:
+            h = h * torch.addmm(self.w3_bias[e], x, self.w3[e])
         return torch.addmm(self.w2_bias[e], h, self.w2[e])
 
     def _dropless(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_w: torch.Tensor) -> torch.Tensor:
@@ -114,6 +128,8 @@ class MoEFeedForward(nn.Module):
         buffer = x.new_zeros(n_exp * capacity + 1, hidden).index_add(0, dest, x.index_select(0, token))
         buffer = buffer[:-1].view(n_exp, capacity, hidden)
         h = self.act(torch.baddbmm(self.w1_bias.unsqueeze(1), buffer, self.w1))
+        if self.w3 is not None:
+            h = h * torch.baddbmm(self.w3_bias.unsqueeze(1), buffer, self.w3)
         out = torch.baddbmm(self.w2_bias.unsqueeze(1), h, self.w2).reshape(n_exp * capacity, hidden)
         out = torch.cat([out, out.new_zeros(1, hidden)], dim=0)  # dropped assignments -> 0
         per_assignment = out.index_select(0, dest) * weight.unsqueeze(-1).to(out.dtype)
@@ -139,7 +155,10 @@ class MoEFeedForward(nn.Module):
         else:
             y = self._dropless(flat, topk_idx, topk_w)
         if self.shared_in is not None:
-            y = y + self.shared_out(self.act(self.shared_in(flat))).to(y.dtype)
+            h = self.act(self.shared_in(flat))
+            if self.shared_up is not None:
+                h = h * self.shared_up(flat)
+            y = y + self.shared_out(h).to(y.dtype)
 
         # auxiliary losses, computed over real (non padding) tokens
         assigned = F.one_hot(topk_idx, self.num_experts).sum(dim=1).to(probs.dtype)  # [N, E]

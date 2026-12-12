@@ -19,7 +19,7 @@ import typing
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
 
@@ -439,10 +439,14 @@ class SynthesizeConfig:
 # =============================================================================
 
 ACTIVATIONS = ("gelu", "gelu_tanh", "gelu_new", "relu", "silu")
+FFN_TYPES = ("standard", "geglu", "swiglu")
+RESIDUAL_ATTENTIONS = ("none", "sum", "mean", "learned")
 
 
 @dataclass
 class MoEConfig:
+    """Mixture-of-Experts FFN layers. The experts, shared ones included, are FFNs of type ``model.ffn_type``."""
+
     enabled: bool = False
     num_experts: int = 8
     top_k: int = 2
@@ -505,6 +509,13 @@ class ModelConfig:
     num_attention_heads: int = 12
     intermediate_size: int = 3072
     hidden_act: str = "gelu"
+    # Feed-forward network of each layer, MoE experts included (Shazeer 2020, "GLU Variants Improve Transformer"):
+    #   standard : act(x W1 + b1) W2 + b2                     DeBERTa / CamemBERTaV2, act = hidden_act
+    #   geglu    : (GELU(x W + b) * (x V + c)) W2 + b2        ModernBERT
+    #   swiglu   : (SiLU(x W + b) * (x V + c)) W2 + b2        SiLU = Swish with beta = 1 (LLaMA)
+    # A gated FFN has three matrices instead of two: intermediate_size x 2/3 (2048 instead of 3072) keeps the
+    # parameters and the compute of the standard FFN, as in the article.
+    ffn_type: str = "standard"
     hidden_dropout_prob: float = 0.1
     attention_probs_dropout_prob: float = 0.1
     max_position_embeddings: int = 512
@@ -519,6 +530,13 @@ class ModelConfig:
     initializer_range: float = 0.02
     pad_token_id: int = 0
     attention_implementation: str = "sdpa"  # sdpa (fused kernel, less memory) | eager
+    # Residual attention (RealFormer, He et al. 2021): the attention of layer l is softmax(R_l), where S_l are the
+    # scores of the layer (q k^T + c2p + p2c, scaled, before the mask) and
+    #   none    : R_l = S_l                            DeBERTa
+    #   sum     : R_l = S_l + R_(l-1)                  RealFormer
+    #   mean    : R_l = (S_l + (l - 1) R_(l-1)) / l    running mean (RealFormer's option for 30+ layers)
+    #   learned : R_l = S_l + alpha_l R_(l-1)          alpha_l learned, one per layer, 1 at initialisation
+    residual_attention: str = "none"
     gradient_checkpointing: bool = False
     # Around each sub-layer (attention, FFN):
     #   post_norm : x = LN(x + f(x))              DeBERTa / CamemBERTaV2
@@ -535,7 +553,10 @@ class ModelConfig:
         for t in self.pos_att_type:
             _check_choice("model.pos_att_type", t, ("c2p", "p2c"))
         _check_choice("model.attention_implementation", self.attention_implementation, ("eager", "sdpa"))
+        _check_choice("model.residual_attention", self.residual_attention, RESIDUAL_ATTENTIONS)
         _check_choice("model.hidden_act", self.hidden_act, ACTIVATIONS)
+        self.ffn_type = self.ffn_type.lower()  # SwiGLU, GeGLU accepted
+        _check_choice("model.ffn_type", self.ffn_type, FFN_TYPES)
         if not self.relative_attention and not self.position_biased_input:
             raise ConfigError("model needs relative_attention and/or position_biased_input")
 
@@ -561,18 +582,141 @@ class ModelConfig:
 # =============================================================================
 
 
+# standard: tokens (or whole words) drawn independently | pmi: PMI-Masking (Levine et al. 2021), the
+# collocations of highest PMI_n are masked as one unit | difference: Difference-Masking (Wilf et al. 2023),
+# the words close to the anchors (words most specific to the domain) are masked more often | domain_pmi:
+# the two, units = collocations ranked by PMI and domain specificity. All but standard need the table
+# built by `python -m drbert.masking_vocab` (vocabulary_path).
+MASKING_STRATEGIES = ("standard", "pmi", "difference", "domain_pmi")
+
+
+def _check_ngram_range(where: str, min_ngram: int, max_ngram: int, min_frequency: int) -> None:
+    if not 2 <= min_ngram <= max_ngram <= 8:
+        raise ConfigError(f"{where}: need 2 <= min_ngram <= max_ngram <= 8")
+    if min_frequency < 1:
+        raise ConfigError(f"{where}.min_frequency must be >= 1")
+
+
+def _check_ratio(where: str, value: float) -> None:
+    if not 0.0 <= value <= 1.0:
+        raise ConfigError(f"{where} must be in [0, 1]")
+
+
 @dataclass
-class MaskingConfig:
-    mask_prob: float = 0.15
-    mask_token_prob: float = 0.8  # share of selected tokens replaced by [MASK]
-    random_token_prob: float = 0.1  # share replaced by a random token (the rest is unchanged)
-    whole_word: bool = False
+class PMIMaskingConfig:
+    """PMI-Masking: units are the word n-grams of highest PMI_n, sampled uniformly (with the other words)."""
+
+    min_ngram: int = 2
+    max_ngram: int = 5
+    min_frequency: int = 10  # n-grams seen fewer times in the corpus are ignored (paper: more than 10)
+    vocabulary_size: int = 800000  # n-grams kept, the same top share of each length (paper: 800K)
 
     def __post_init__(self):
+        _check_ngram_range("masking.pmi", self.min_ngram, self.max_ngram, self.min_frequency)
+        if self.vocabulary_size < 1:
+            raise ConfigError("masking.pmi.vocabulary_size must be >= 1")
+
+
+@dataclass
+class DifferenceMaskingConfig:
+    """Difference-Masking: whole words sampled with a weight = rank of their closeness to the anchors."""
+
+    use_semantic_anchors: bool = True  # weight from the cosine to the nearest anchor; false: from the word's own TF-ICF
+    num_anchors: int = 1000  # anchors = words of highest TF-ICF (paper: 20 was best on its two tasks)
+    embedding_model: str = ""  # frozen encoder (Hugging Face directory or name) that embeds the words
+    embedded_words: int = 100000  # most frequent words embedded; the others get the median weight
+    min_frequency: int = 10
+    random_ratio: float = 0.0  # share of the masking budget drawn uniformly (paper: 0)
+
+    def __post_init__(self):
+        if self.num_anchors < 1 or self.embedded_words < 1:
+            raise ConfigError("masking.difference: num_anchors and embedded_words must be >= 1")
+        if self.min_frequency < 1:
+            raise ConfigError("masking.difference.min_frequency must be >= 1")
+        _check_ratio("masking.difference.random_ratio", self.random_ratio)
+
+
+@dataclass
+class DomainPMIMaskingConfig:
+    """Domain-aware PMI-Masking: n-grams ranked by pmi_weight x rank(PMI_n) + domain_weight x rank(domain score),
+    sampled with that weight, except a random_ratio share of the budget drawn uniformly."""
+
+    pmi_weight: float = 0.5
+    domain_weight: float = 0.5
+    random_ratio: float = 0.3
+    min_frequency: int = 10
+    min_ngram: int = 2
+    max_ngram: int = 5
+    vocabulary_size: int = 800000
+
+    def __post_init__(self):
+        _check_ngram_range("masking.domain_pmi", self.min_ngram, self.max_ngram, self.min_frequency)
+        if self.pmi_weight < 0 or self.domain_weight < 0 or self.pmi_weight + self.domain_weight <= 0:
+            raise ConfigError("masking.domain_pmi: pmi_weight and domain_weight must be >= 0, with a positive sum")
+        if self.vocabulary_size < 1:
+            raise ConfigError("masking.domain_pmi.vocabulary_size must be >= 1")
+        _check_ratio("masking.domain_pmi.random_ratio", self.random_ratio)
+
+
+@dataclass
+class MaskingConfig:
+    strategy: str = "standard"  # standard | pmi | difference | domain_pmi
+    mask_prob: float = 0.15  # standard: probability of each token (word); others: budget, share of the tokens
+    mask_token_prob: float = 0.8  # share of selected tokens replaced by [MASK] (per unit, except standard)
+    random_token_prob: float = 0.1  # share replaced by a random token (the rest is unchanged)
+    whole_word: bool = False  # standard only: the other strategies always mask whole words
+    # Files of pmi | difference | domain_pmi, all written by `python -m drbert.masking_vocab --config <this file>`
+    vocabulary_path: str = ""  # masking table (.npz) read by the training
+    domain_frequencies: str = ""  # directory of the n-gram counts of the domain corpus
+    domain_data: List[Any] = field(default_factory=list)  # corpus counted there (as data.train; default: data.train)
+    reference_frequencies: str = ""  # directory of the counts of a general corpus, or word-frequency file (.tsv, .json)
+    reference_data: List[Any] = field(default_factory=list)  # general corpus counted there (same tokenizer)
+    max_tokens: int = 0  # tokens counted per corpus, spread over its sources (0 = all)
+    pmi: PMIMaskingConfig = field(default_factory=PMIMaskingConfig)
+    difference: DifferenceMaskingConfig = field(default_factory=DifferenceMaskingConfig)
+    domain_pmi: DomainPMIMaskingConfig = field(default_factory=DomainPMIMaskingConfig)
+
+    def __post_init__(self):
+        _check_choice("masking.strategy", self.strategy, MASKING_STRATEGIES)
         if not 0.0 < self.mask_prob < 1.0:
             raise ConfigError("masking.mask_prob must be in (0, 1)")
         if self.mask_token_prob < 0 or self.random_token_prob < 0 or self.mask_token_prob + self.random_token_prob > 1:
             raise ConfigError("masking: mask_token_prob + random_token_prob must be <= 1")
+        if self.max_tokens < 0:
+            raise ConfigError("masking.max_tokens must be >= 0")
+        if self.strategy != "standard" and not self.vocabulary_path:
+            raise ConfigError(
+                f"masking.strategy={self.strategy} needs masking.vocabulary_path, the table built by "
+                "`python -m drbert.masking_vocab --config <config>`"
+            )
+        if self.strategy == "difference" and self.difference.use_semantic_anchors and not self.difference.embedding_model:
+            raise ConfigError(
+                "masking.difference.use_semantic_anchors needs masking.difference.embedding_model, the frozen encoder "
+                "that embeds the words (e.g. a local copy of Dr-BERT/DrBERT-7GB); or set use_semantic_anchors: false"
+            )
+
+    def build_parameters(self) -> Dict[str, Any]:
+        """The settings the table of ``vocabulary_path`` depends on (the training checks they did not change)."""
+        if self.strategy == "pmi":
+            return {"strategy": "pmi", **to_dict(self.pmi)}
+        if self.strategy == "difference":
+            params = to_dict(self.difference)
+            params.pop("random_ratio")
+            if not self.difference.use_semantic_anchors:
+                for name in ("num_anchors", "embedding_model", "embedded_words"):
+                    params.pop(name)
+            return {"strategy": "difference", **params}
+        if self.strategy == "domain_pmi":
+            params = to_dict(self.domain_pmi)
+            params.pop("random_ratio")
+            return {"strategy": "domain_pmi", **params}
+        return {"strategy": self.strategy}
+
+    def counting_requirements(self) -> Tuple[int, int]:
+        """(longest n-gram, minimum frequency) of the counts: those of the three strategies, so that counts made
+        for one of them serve the others."""
+        max_n = max(self.pmi.max_ngram, self.domain_pmi.max_ngram)
+        return max_n, min(self.pmi.min_frequency, self.difference.min_frequency, self.domain_pmi.min_frequency)
 
 
 @dataclass

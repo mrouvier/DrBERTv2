@@ -1,6 +1,7 @@
 """Hugging Face configuration of the models exported with their code: a DeBERTa-v2/v3 encoder in which
 the feed-forward layer of some layers is a Mixture of Experts, and/or with pre-norm or hyper-connections
-around its sub-layers (``residual``).
+around its sub-layers (``residual``), and/or with gated feed-forward layers (``ffn_type``: geglu, swiglu),
+and/or with residual attention (RealFormer, ``residual_attention``: sum, mean, learned).
 
 Shipped with the exported models (``trust_remote_code``), with modeling_drbert_moe.py, deberta.py,
 moe.py and hyper_connections.py: it imports nothing from the toolkit.
@@ -47,6 +48,7 @@ class DrBertMoEConfig(PretrainedConfig):
         num_attention_heads=12,
         intermediate_size=3072,
         hidden_act="gelu",
+        ffn_type="standard",
         hidden_dropout_prob=0.1,
         attention_probs_dropout_prob=0.1,
         max_position_embeddings=512,
@@ -61,6 +63,7 @@ class DrBertMoEConfig(PretrainedConfig):
         initializer_range=0.02,
         attention_implementation="sdpa",
         residual="post_norm",
+        residual_attention="none",
         hyper_connections=None,
         moe=None,
         pooler_hidden_size=None,
@@ -77,6 +80,7 @@ class DrBertMoEConfig(PretrainedConfig):
         self.num_attention_heads = num_attention_heads
         self.intermediate_size = intermediate_size
         self.hidden_act = hidden_act
+        self.ffn_type = ffn_type  # standard | geglu | swiglu (absent from the exports made before: standard)
         self.hidden_dropout_prob = hidden_dropout_prob
         self.attention_probs_dropout_prob = attention_probs_dropout_prob
         self.max_position_embeddings = max_position_embeddings
@@ -91,6 +95,8 @@ class DrBertMoEConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.attention_implementation = attention_implementation
         self.residual = residual  # post_norm | pre_norm | hc | mhc (absent from the exports made before: post_norm)
+        # none | sum | mean | learned (absent from the exports made before: none)
+        self.residual_attention = residual_attention
         self.hyper_connections = {**HYPER_CONNECTIONS_DEFAULTS, **(hyper_connections or {})}
         self.moe = {**MOE_DEFAULTS, **(moe or {})}
         self.pooler_hidden_size = pooler_hidden_size or hidden_size

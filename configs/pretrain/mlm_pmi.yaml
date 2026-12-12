@@ -1,0 +1,26 @@
+# =============================================================================
+# MLM avec PMI-Masking (Levine et al., ICLR 2021, « PMI-Masking: Principled Masking of Correlated
+# Spans ») : les collocations du corpus, n-grammes de 2 à 5 mots au PMI_n le plus élevé, sont masquées
+# d'un bloc ; les autres mots sont masqués en entier. Les autres réglages de mlm.yaml sont inchangés.
+#   1) table (CPU)  : sbatch slurm/jz_masking_vocab.slurm configs/pretrain/mlm_pmi.yaml
+#   2) entraînement : bash slurm/jz_chain.sh 5 slurm/jz_pretrain.slurm configs/pretrain/mlm_pmi.yaml
+# mask_prob vaut 0.15 comme dans l'article ; mlm.yaml masque 0.30 : alignez-les pour comparer.
+# Autres stratégies : mlm_difference.yaml, mlm_domain_pmi.yaml ; strategy: standard est le masquage
+# de mlm.yaml (par token, ou par mot avec whole_word: true).
+# =============================================================================
+inherit: mlm.yaml
+
+run_name: drbertv2-base-mlm-pmi
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-pmi
+
+objective:
+  masking:
+    strategy: pmi                    # standard | pmi | difference | domain_pmi
+    mask_prob: 0.15                  # budget : part des tokens (non spéciaux) masqués
+    vocabulary_path: $WORK/drbertv2/masking/pmi.npz              # table lue par l'entraînement
+    domain_frequencies: $WORK/drbertv2/masking/counts-domain     # comptes des n-grammes de data.train
+    pmi:
+      min_ngram: 2
+      max_ngram: 5
+      min_frequency: 10              # n-grammes vus au moins 10 fois dans le corpus
+      vocabulary_size: 800000        # n-grammes gardés (article : 800K, ~la moitié des tokens couverts)

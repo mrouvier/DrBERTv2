@@ -1,0 +1,15 @@
+# =============================================================================
+# RealFormer avec un coefficient appris par couche : R_l = S_l + alpha_l R_(l-1). Au départ
+# alpha_l = 1, c'est-à-dire la somme de RealFormer. Les alpha_l restent sur AdamW sans weight decay,
+# avec Muon aussi.
+#   bash slurm/jz_chain.sh 6 slurm/jz_pretrain.slurm configs/pretrain/mlm_realformer_learned.yaml
+# Mémoire : pour le gradient de alpha_l, chaque couche garde R_(l-1) en float32. Cela fait environ
+# +10 Go au micro-batch 64 (512 tokens, modèle base), en plus du max_mem_gb de mlm.yaml.
+# =============================================================================
+inherit: mlm_realformer.yaml
+
+run_name: drbertv2-base-mlm-realformer-learned
+output_dir: $SCRATCH/drbertv2/runs/base-mlm-realformer-learned
+
+model:
+  residual_attention: learned
