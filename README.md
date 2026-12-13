@@ -902,6 +902,13 @@ Couverture :
 Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premier run sur H100
 (`slurm/jz_smoke_test.slurm`) reste la vérification CUDA / NCCL.
 
+Sur GitHub, les tests tournent à chaque push, quelle que soit la branche
+([`.github/workflows/tests.yml`](.github/workflows/tests.yml), onglet *Actions*). Ils tournent aussi
+sur les pull requests venant d'un fork, et à la demande (*Run workflow*). Deux jobs en parallèle,
+sur CPU avec Python 3.13 :
+- les dernières versions des dépendances, celles d'un `pip install -e .` neuf (transformers 5) ;
+- transformers 4.
+
 ## À vérifier / limites
 
 - **Paramètres Jean Zay.** La documentation IDRIS n'était pas accessible pendant l'écriture. Les
@@ -915,8 +922,7 @@ Les chemins bf16 / fp16 / `torch.compile` ont été exécutés sur CPU. Le premi
   (même largeur, moitié de la profondeur).
 - **ModernELECTRA** utilise StableAdamW sans écrêtage. Ici c'est AdamW avec écrêtage à 1.0.
 - **Export HF des modèles MoE, pre-norm, HC, mHC, GeGLU, SwiGLU et RealFormer** : testé avec
-  transformers 4.57. Le code exporté vise aussi transformers 5, sans y avoir été exécuté pour
-  pre-norm, HC, mHC, GeGLU, SwiGLU et RealFormer.
+  transformers 4.57 et 5.27 ; la CI GitHub teste les deux à chaque push.
 - **HC et mHC** : les deux articles les évaluent sur des modèles génératifs (OLMo pour HC, un MoE
   de 27B pour mHC), pas sur un encodeur MLM. Leur gain ici est à mesurer sur DrBenchmark.
 - **GeGLU et SwiGLU** : l'article les évalue sur T5 (encodeur-décodeur, sans biais, pré-entraîné

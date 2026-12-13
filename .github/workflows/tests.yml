@@ -1,0 +1,51 @@
+# Tests du toolkit (python -m pytest tests) sur GitHub Actions, sur CPU :
+#   - à chaque push, sur toutes les branches ;
+#   - sur les pull requests ouvertes depuis un fork (celles du dépôt sont testées par leur push) ;
+#   - à la demande : onglet Actions > Tests > Run workflow.
+# Deux jobs en parallèle, avec les dépendances de pyproject.toml :
+#   - « dernières versions » : ce que donne `pip install -e .` le jour du run (transformers 5) ;
+#   - « transformers 4 » : transformers < 5, la version de l'environnement de test local (4.57).
+# torch vient de l'index CPU de PyTorch : la roue par défaut embarque CUDA (plusieurs Go).
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests (${{ matrix.versions }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - versions: dernières versions
+            constraint: ""
+          - versions: transformers 4
+            constraint: "transformers<5"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Installation
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          echo "${{ matrix.constraint }}" > "$RUNNER_TEMP/constraints.txt"
+          pip install -c "$RUNNER_TEMP/constraints.txt" -e ".[dev,data]"
+          python -c "import sys, torch, transformers, tokenizers, numpy; print('python', sys.version.split()[0], '| torch', torch.__version__, '| transformers', transformers.__version__, '| tokenizers', tokenizers.__version__, '| numpy', numpy.__version__)"
+
+      - name: Tests
+        run: python -m pytest tests -q -rs --durations=10
